@@ -1,5 +1,35 @@
 # setup-transfer-clash — 更新日志
 
+## 2026-12-11: 修复国内分流与部署脚本缺陷，全面安全与健壮性优化
+
+**Bug 修复**
+
+- `scripts/sub_server.py`:
+  - **修复国内域名全走代理问题**：在 `GEOIP,CN,DIRECT,no-resolve` 前补齐 `GEOSITE,private,DIRECT` 与 `GEOSITE,cn,DIRECT`，避免系统代理模式下域名请求因 `no-resolve` 全部穿透至 `MATCH`
+  - **修复 YAML 类型误解析风险**：`PROXY_TEMPLATE` 中 `server` / `uuid` / `flow` / `servername` / `network` / `public-key` / `short-id` / `client-fingerprint` 强制加双引号并转义，防止纯数字或科学计数法 `short-id` 解析异常
+  - **修复速率限制并发安全与内存泄漏**：引入 `threading.Lock` 保护滑动窗口，并在超过 IP 上限时自动清理过期记录
+  - **修复伪造转发头绕过限流**：新增 `TRUSTED_PROXIES`（默认 `127.0.0.1,::1`），仅当来源 IP 在信任列表中时才读取 `X-Real-IP` / `X-Forwarded-For`
+  - 补充 `RATE_LIMIT` / `RATE_WINDOW` / `TRUSTED_PROXIES` 环境变量覆盖与默认配置写入
+- `scripts/full_deploy.py`:
+  - **修复 `get_users()` 运行时崩溃**：修复外层 f-string 未转义 `{email}` / `{sub_id}` 导致的 `NameError`
+  - **修复重装覆盖订阅端口**：重装/更新时默认复用 `/opt/sub-server/config.conf` 已有 `SUB_PORT` 和限流配置（新增 `--new-port` 按需轮换）
+  - **修复 3x-ui 面板端口硬编码**：改为从 `x-ui.db` 读取真实 `webPort` 与 `webBasePath`
+
+**功能与健壮性优化**
+
+- `scripts/sub_server.py`:
+  - 3x-ui 数据库改为只读 URI 模式打开，自动过滤已禁用的用户（`enable=false`）
+  - 自动查询 `client_traffics` 输出 `Subscription-Userinfo` 响应头，Clash 客户端可显示流量与到期时间
+  - DNS 新增 `proxy-server-nameserver`，日志文件改用 `RotatingFileHandler` (5MB × 3)，新增 `SIGTERM` 优雅退出与 `daemon_threads`
+  - `subId` 改为严格正则校验，防止响应头注入
+- `scripts/full_deploy.py`:
+  - 新增 `--only-sub`（仅更新订阅服务）、SSH 密钥登录与 CLI 参数支持
+  - BBR 改为幂等写入 `/etc/sysctl.d/99-bbr.conf` 并校验内核 >= 4.9；防火墙兼容 `ufw` / `firewalld` / `iptables`；随机端口检查远程占用
+- `scripts/status_check.py`: 新增独立巡检脚本，替换 `actions/status.md` 中的内联代码
+- `SKILL.md` / `README.md` / `actions/deploy.md` / `actions/status.md`: 同步更新文档，移除已废弃的 Fake-IP 与自动测速描述，修正安装路径与 `python3` 命令
+
+---
+
 ## 2026-03-27: 终极配置模板 — 无视数据库版本、永不报错
 
 **重大更新**
