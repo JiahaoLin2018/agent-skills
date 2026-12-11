@@ -1,5 +1,25 @@
 # setup-transfer-clash — 更新日志
 
+## 2026-12-11 (v2): 双节点加速 (Hysteria 2 + Reality)、3x-ui 自动初始化与 HTTPS TLS 1.3 订阅
+
+**重大新功能**
+
+- `scripts/full_deploy.py`:
+  - **3x-ui 自动初始化**：新 VPS 若无启用的 VLESS-Reality 入站，自动调用 `xray x25519` 生成密钥对、8 组 ShortID，创建 TCP 443 + `xtls-rprx-vision` + Sniffing 标准入站及 1 个默认客户端（已有入站自动跳过，保证 0 影响）
+  - **跨国高延迟内核调优**（参考 `vpn-speed-harden`）：写入 `/etc/sysctl.d/99-xui-tune.conf`（BBR + `fq` + 32MB 缓冲 + `tcp_mtu_probing=2` + `tcp_reordering=16`），自动适配单队列 `fq` / 多队列 `mq`，持久化 `net-tune-vpn.service`（含 `initcwnd 32` 与 UDP 端口跳跃），自动为 <=1GB 内存添加 1GB Swap 保护
+  - **一键部署 Hysteria 2**：UDP 443 + `20000-50000 -> 443` 端口跳跃 + 伪装站点；同时支持自有海外域名 `acme.sh` Let's Encrypt ECDSA 真证书自动续签（`--hy2-domain`）与无域名自签证书兜底（`--hy2-self-signed`）
+  - **3x-ui 面板订阅二维码联动 & 5 位随机 HTTPS 端口**：HTTPS TLS 1.3 订阅端口改用 5 位随机端口 (`10000-65535`，防 `2096` 高频扫描，重装默认复用，新增 `--new-tls-port`)；自动将 3x-ui 官方订阅监听收拢至 `127.0.0.1:2097`（零公网暴露）并设置 `subURI` 指向 `sub-server`，在 3x-ui 面板点击客户端二维码即可直接扫码/复制双节点 HTTPS 订阅链接
+  - 新增 `--only-hy2`、`--password-file` 与全量修改前自动备份到 `/root/vpn-backups/`
+- `scripts/sub_server.py`:
+  - **修复 Google Play 分流死锁**：在 `GEOSITE,cn,DIRECT` 之前加入 `gvt1/2/3.com`、`ggpht.com`、`xn--ngstr-lra8j.com`、`googleapis.cn`、`dl.google.com` 走 `🔰 节点选择`（支持 Hysteria2 满速下载，避免海外 VPS 回连中国 GGC 节点超时）
+  - **双节点动态下发**：自动输出 `Hysteria2`（含端口跳跃与 `8MB/16MB/20MB/32MB` 大 QUIC 窗口调优）+ `VLESS-Reality`（IP 直连 + `xudp`），AI/Google 仍硬绑定 `VLESS-Reality`；未配 HY2 时无缝回退单节点
+  - **原生 HTTP + HTTPS (TLS 1.3) 双监听**：保留原 HTTP 随机端口 0 影响兼容，同时在 5 位随机 `TLS_PORT` 启用原生 TLS 1.3 加密订阅，零 Nginx 内存开销
+  - 新增 `geodata-mode: true`、`geo-auto-update: true` 与 `PROFILE_NAME` 持久化兼容
+- `references/3xui-guide.md`: 新增 3x-ui 入站与客户端全字段释义及新增/停用客户端教程
+- `scripts/status_check.py`: 新增 BBR/qdisc、`hysteria-server`、UDP 端口跳跃、ACME 证书到期时间及 HTTPS 双监听巡检
+
+---
+
 ## 2026-12-11: 修复国内分流与部署脚本缺陷，全面安全与健壮性优化
 
 **Bug 修复**

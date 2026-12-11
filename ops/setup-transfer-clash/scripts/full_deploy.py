@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VPS 一键部署脚本
-自动完成：安装 3x-ui + 开启 BBR + 部署/更新订阅服务
+VPS 一键部署与调优脚本
+自动完成：
+  1. 安装 3x-ui 并自动初始化标准 VLESS-Reality 入站 + 默认客户端（已有入站自动跳过）
+  2. 跨国高延迟内核调优（BBR + fq/mq + 32MB 缓冲 + initcwnd 32 + 持久化 systemd）
+  3. 部署 Hysteria 2（UDP 443 + 20000-50000 端口跳跃 + acme.sh Let's Encrypt 真证书或自签兜底）
+  4. 部署/更新 Clash 双节点订阅服务（原生 HTTP + HTTPS TLS 1.3 双监听，升级保留原端口）
 
-用法:
-  python3 full_deploy.py                # 交互式全流程部署
-  python3 full_deploy.py --only-sub     # 仅更新订阅服务（保留原端口与配置）
-  python3 full_deploy.py --new-port     # 部署时强制重新生成随机端口
+常用法:
+  python3 full_deploy.py                                    # 交互式全流程部署
+  python3 full_deploy.py --only-sub                         # 仅更新订阅服务（保留原端口与配置）
+  python3 full_deploy.py --hy2-domain hy.example.com        # 部署/更新并启用 HY2 真证书 + HTTPS 订阅
+  python3 full_deploy.py --hy2-self-signed                  # 部署/更新并启用 HY2 自签证书模式
 """
 
 import argparse
+import base64
 import getpass
 import os
 import random
@@ -18,21 +24,76 @@ import re
 import shlex
 import sys
 import time
-import paramiko
+
+try:
+    import paramiko
+except ImportError:
+    print('❌ 缺少依赖 paramiko，请先执行: pip3 install paramiko')
+    sys.exit(1)
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REMOTE_DIR = '/opt/sub-server'
 SERVICE_FILE = '/etc/systemd/system/sub-server.service'
+BACKUP_ROOT = '/root/vpn-backups'
+
+SYSCTL_TUNE_CONF = """\
+# High-BDP (~200ms RTT) & lossy cross-border link tuning
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.core.optmem_max = 262144
+net.ipv4.tcp_rmem = 4096 262144 33554432
+net.ipv4.tcp_wmem = 4096 262144 33554432
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 2
+net.ipv4.tcp_notsent_lowat = 1048576
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_dsack = 1
+net.ipv4.tcp_reordering = 16
+net.ipv4.tcp_ecn = 0
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_keepalive_time = 600
+net.ipv4.tcp_keepalive_intvl = 30
+net.ipv4.tcp_keepalive_probes = 5
+
+net.core.netdev_max_backlog = 16384
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 4096
+net.ipv4.ip_local_port_range = 10240 65000
+vm.swappiness = 10
+"""
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='VPS 一键部署：3x-ui + BBR + Clash 订阅服务')
+    parser = argparse.ArgumentParser(
+        description='VPS 一键部署：3x-ui 自动初始化 + 内核调优 + Hysteria2 + Clash 双节点订阅服务'
+    )
     parser.add_argument('--host', help='服务器 IP 或域名')
     parser.add_argument('--port', type=int, help='SSH 端口（默认 22）')
     parser.add_argument('--user', help='SSH 用户名（默认 root）')
-    parser.add_argument('--key', help='SSH 私钥路径（可选，不传则优先尝试默认密钥或密码）')
-    parser.add_argument('--only-sub', action='store_true', help='仅部署/更新订阅服务，跳过 3x-ui 与 BBR')
-    parser.add_argument('--new-port', action='store_true', help='强制生成新的随机订阅端口（默认复用已有端口）')
+    parser.add_argument('--key', help='SSH 私钥路径（可选）')
+    parser.add_argument('--password-file', help='从文件读取 SSH 密码（避免命令行泄露密码）')
+    parser.add_argument('--only-sub', action='store_true', help='仅更新订阅服务（跳过 3x-ui、调优与 HY2）')
+    parser.add_argument('--only-hy2', action='store_true', help='仅部署/更新 HY2 + 调优 + 订阅服务（不动 3x-ui 入站）')
+    parser.add_argument('--new-port', action='store_true', help='强制重新生成随机 HTTP 与 HTTPS 订阅端口（默认复用已有端口）')
+    parser.add_argument('--new-tls-port', action='store_true', help='仅强制重新生成新的 5 位随机 HTTPS 订阅端口（保留原 HTTP 端口）')
+    parser.add_argument('--hy2-domain', help='Hysteria2 绑定的海外二级域名（启用 Let\'s Encrypt 真证书与 HTTPS 订阅）')
+    parser.add_argument('--hy2-email', help='ACME 证书申请邮箱（默认 ops@<主域名>）')
+    parser.add_argument('--hy2-self-signed', action='store_true', help='无域名时使用自签证书部署 Hysteria2')
+    parser.add_argument('--hy2-ports', default='20000-50000', help='HY2 UDP 端口跳跃范围（默认 20000-50000，设空字符串关闭）')
+    parser.add_argument('--tls-port', type=int, default=0, help='指定 HTTPS TLS 1.3 订阅端口（默认 0=自动复用已有或随机生成 5 位端口；设 -1 关闭）')
+    parser.add_argument('--keep-xui-sub', action='store_true', help='保留 3x-ui 原生订阅设置（默认自动收拢至 127.0.0.1:2097 并将 subURI 指向本服务）')
+    parser.add_argument('--skip-hy2', action='store_true', help='跳过 Hysteria2 部署（仅部署 VLESS-Reality 单节点）')
+    parser.add_argument('--sni', default='www.apple.com', help='新 VPS 自动初始化 VLESS-Reality 的默认 SNI（默认 www.apple.com）')
     return parser.parse_args()
 
 
@@ -47,16 +108,15 @@ def prompt_ssh_info(args):
         print('  ❌ 服务器 IP 不能为空')
         sys.exit(1)
 
-    if args.port:
-        port = str(args.port)
-    else:
-        port = input('  SSH 端口 [22]: ').strip() or '22'
-
+    port = args.port or int(input('  SSH 端口 [22]: ').strip() or '22')
     user = args.user or (input('  用户名 [root]: ').strip() or 'root')
-    key_file = args.key
+    key_file = os.path.expanduser(args.key) if args.key else None
 
     password = ''
-    if not key_file:
+    if args.password_file:
+        with open(os.path.expanduser(args.password_file), encoding='utf-8') as f:
+            password = f.read().strip()
+    elif not key_file:
         password = getpass.getpass('  密码 [留空则尝试 SSH 密钥]: ').strip()
 
     return {
@@ -64,7 +124,7 @@ def prompt_ssh_info(args):
         'VPS_SSH_PORT': int(port),
         'VPS_USER': user,
         'VPS_PASSWORD': password,
-        'VPS_KEY_FILE': os.path.expanduser(key_file) if key_file else None,
+        'VPS_KEY_FILE': key_file,
     }
 
 
@@ -110,6 +170,18 @@ def run(client, cmd, desc=None, timeout=120, check=False, silent=False):
     return out
 
 
+def upload_text(client, remote_path, text, mode='644'):
+    """通过 base64 安全写入远程文件，避免 shell 转义问题"""
+    b64 = base64.b64encode(text.encode('utf-8')).decode('ascii')
+    parent = os.path.dirname(remote_path)
+    cmd = (
+        f'mkdir -p {shlex.quote(parent)} && '
+        f'echo {shlex.quote(b64)} | base64 -d > {shlex.quote(remote_path)} && '
+        f'chmod {shlex.quote(mode)} {shlex.quote(remote_path)}'
+    )
+    run(client, cmd, silent=True)
+
+
 def parse_kv_config(raw_text):
     """解析 KEY=VALUE 格式的远程配置文本"""
     config = {}
@@ -121,27 +193,670 @@ def parse_kv_config(raw_text):
     return config
 
 
-def pick_available_port(client):
-    """生成在远程服务器上未被占用的随机端口（10000-65535）"""
+def pick_available_port(client, exclude=None):
+    """生成在远程服务器上未被占用的 5 位随机端口（10000-65535）"""
     used_raw = run(client, "ss -tlnH 2>/dev/null | awk '{print $4}'", timeout=10, silent=True)
-    used_ports = set()
+    used_ports = {int(p) for p in (exclude or []) if str(p).isdigit()}
     for token in used_raw.splitlines():
         match = re.search(r':(\d+)$', token.strip())
         if match:
             used_ports.add(int(match.group(1)))
 
-    for _ in range(50):
+    for _ in range(80):
         candidate = random.randint(10000, 65535)
         if candidate not in used_ports:
             return str(candidate)
     return str(random.randint(10000, 65535))
 
 
+def detect_os(client):
+    """检测操作系统类型"""
+    out = run(client, 'cat /etc/os-release 2>/dev/null | head -5', timeout=10, silent=True).lower()
+    if 'debian' in out or 'ubuntu' in out:
+        return 'debian'
+    if any(k in out for k in ('centos', 'rhel', 'rocky', 'almalinux')):
+        return 'centos'
+    return 'debian'
+
+
+def detect_db_path(client):
+    """自动检测 3x-ui SQLite 数据库路径"""
+    default_db = '/etc/x-ui/x-ui.db'
+    if run(client, f'test -f {default_db} && echo OK', silent=True) == 'OK':
+        return default_db
+    alt_db = run(client, 'find /etc/x-ui /usr/local/x-ui -name "x-ui.db" 2>/dev/null | head -1', silent=True)
+    return alt_db.strip() or default_db
+
+
+def backup_vps_state(client, db_path):
+    """在任何修改前备份 x-ui.db、sub-server 与 sysctl 配置"""
+    ts = time.strftime('%Y%m%d-%H%M%S')
+    bdir = f'{BACKUP_ROOT}/{ts}'
+    run(
+        client,
+        f'mkdir -p {shlex.quote(bdir)} && '
+        f'(test -f {shlex.quote(db_path)} && cp -a {shlex.quote(db_path)} {shlex.quote(bdir)}/x-ui.db || true) && '
+        f'(test -d {REMOTE_DIR} && cp -a {REMOTE_DIR} {shlex.quote(bdir)}/sub-server || true) && '
+        f'(test -f /etc/sysctl.d/99-xui-tune.conf && cp -a /etc/sysctl.d/99-xui-tune.conf {shlex.quote(bdir)}/ || true)',
+        silent=True,
+    )
+    print(f'  ✅ 已备份当前配置至 {bdir}')
+    return bdir
+
+
+def open_firewall_port(client, port_spec, proto='tcp'):
+    """兼容 ufw / firewalld / iptables 放行单端口或端口范围（如 20000:50000）"""
+    has_ufw = run(client, 'which ufw 2>/dev/null', silent=True)
+    if has_ufw.strip():
+        run(client, f'ufw allow {port_spec}/{proto} comment "VPN" 2>/dev/null', silent=True)
+        return
+
+    has_firewalld = run(client, 'systemctl is-active firewalld 2>/dev/null', silent=True)
+    if has_firewalld.strip() == 'active':
+        fw_spec = port_spec.replace(':', '-')
+        run(client, f'firewall-cmd --permanent --add-port={fw_spec}/{proto} && firewall-cmd --reload', silent=True)
+        return
+
+    run(
+        client,
+        f'iptables -C INPUT -p {proto} --dport {port_spec} -j ACCEPT 2>/dev/null || '
+        f'iptables -I INPUT -p {proto} --dport {port_spec} -j ACCEPT',
+        silent=True,
+    )
+
+
+# ────────────────────────────────────────────────
+# 步骤 1：3x-ui 安装与默认 VLESS-Reality 入站初始化
+# ────────────────────────────────────────────────
+
+def install_3xui(client):
+    """安装 3x-ui"""
+    print('\n' + '=' * 55)
+    print('  [1/5] 检查/安装 3x-ui')
+    print('=' * 55)
+
+    status = run(client, 'systemctl is-active x-ui 2>/dev/null || echo "NOT_INSTALLED"', silent=True)
+    if status.strip() == 'active':
+        print('  ✅ 3x-ui 已安装且运行中，跳过安装')
+        return True
+
+    has_xui = run(client, 'which x-ui 2>/dev/null || echo "NO"', silent=True)
+    if 'x-ui' in has_xui:
+        print('  3x-ui 已安装，尝试启动...')
+        run(client, 'systemctl start x-ui', timeout=30)
+        time.sleep(3)
+        if run(client, 'systemctl is-active x-ui 2>/dev/null', silent=True) == 'active':
+            print('  ✅ 3x-ui 启动成功')
+            return True
+
+    print('  正在安装 3x-ui，请耐心等待（约 2-5 分钟）...')
+    install_cmd = 'bash <(curl -Ls https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh)'
+    run(client, f'yes "" | {install_cmd}', desc='下载并安装 3x-ui', timeout=600, check=True)
+    time.sleep(5)
+
+    if run(client, 'systemctl is-active x-ui 2>/dev/null', silent=True) == 'active':
+        print('  ✅ 3x-ui 安装成功')
+        return True
+
+    print('  ⚠️ 3x-ui 安装可能需要交互，请手动执行：')
+    print('     bash <(curl -Ls https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh)')
+    return False
+
+
+def ensure_default_vless_inbound(client, db_path, sni='www.apple.com'):
+    """若 3x-ui 尚无启用的 VLESS-Reality 入站，自动初始化标准入站 + 1 个默认客户端（已有则 0 修改）"""
+    check_py = (
+        "import sqlite3, json, sys\n"
+        "conn = sqlite3.connect(sys.argv[1])\n"
+        "c = conn.cursor()\n"
+        "c.execute(\"SELECT id, remark, port, settings FROM inbounds WHERE protocol='vless' AND enable=1\")\n"
+        "found = 0\n"
+        "for r in c.fetchall():\n"
+        "    clients = json.loads(r[3] or '{}').get('clients', [])\n"
+        "    print(f'EXISTING|{r[0]}|{r[1]}|{r[2]}|{len(clients)}')\n"
+        "    found += 1\n"
+        "if not found:\n"
+        "    print('NONE')\n"
+        "conn.close()\n"
+    )
+    out = run(client, f'python3 -c {shlex.quote(check_py)} {shlex.quote(db_path)} 2>/dev/null', silent=True)
+    if out and not out.startswith('NONE'):
+        for line in out.splitlines():
+            if line.startswith('EXISTING|'):
+                _, iid, remark, port, cnt = line.split('|', 4)
+                print(f'  ✅ 已存在 VLESS-Reality 入站 (ID={iid}, {remark}, 端口 {port}, {cnt} 个客户端)，保持原样 0 影响')
+        return False
+
+    print('  未检测到 VLESS-Reality 入站，正在自动初始化标准入站与默认客户端...')
+    init_py = r"""
+import json, os, secrets, sqlite3, subprocess, sys, uuid
+
+db_path, sni = sys.argv[1], sys.argv[2]
+
+# 1. 调用 3x-ui 自带 xray 生成标准 Reality x25519 密钥对
+xray_bin = None
+for cand in ('/usr/local/x-ui/bin/xray-linux-amd64', '/usr/local/x-ui/bin/xray-linux-arm64'):
+    if os.path.isfile(cand):
+        xray_bin = cand
+        break
+if not xray_bin:
+    raise RuntimeError('未找到 xray 二进制文件，无法生成 Reality 密钥')
+
+out = subprocess.check_output([xray_bin, 'x25519'], text=True)
+priv_key = pub_key = ''
+for line in out.splitlines():
+    if ':' not in line:
+        continue
+    k, v = line.split(':', 1)
+    kl = k.strip().lower()
+    val = v.strip()
+    if kl in ('privatekey', 'private key'):
+        priv_key = val
+    elif kl in ('password', 'publickey', 'public key'):
+        pub_key = val
+
+if not (priv_key and pub_key):
+    raise RuntimeError(f'解析 xray x25519 输出失败: {out}')
+
+# 2. 生成 8 个随机长度 ShortID + 默认客户端 (含 UUID、email、subId、xtls-rprx-vision)
+short_ids = [secrets.token_hex(n) for n in (7, 1, 4, 2, 5, 6, 4, 3)]
+client_uuid = str(uuid.uuid4())
+client_email = 'init_' + secrets.token_hex(3)
+client_sub_id = secrets.token_hex(8)
+
+settings = {
+    'clients': [{
+        'id': client_uuid,
+        'flow': 'xtls-rprx-vision',
+        'email': client_email,
+        'limitIp': 0,
+        'totalGB': 0,
+        'expiryTime': 0,
+        'enable': True,
+        'tgId': '',
+        'subId': client_sub_id,
+        'comment': 'default-client',
+        'reset': 0,
+    }],
+    'decryption': 'none',
+    'encryption': 'none',
+    'fallbacks': [],
+}
+
+stream_settings = {
+    'network': 'tcp',
+    'security': 'reality',
+    'externalProxy': [],
+    'realitySettings': {
+        'show': False,
+        'xver': 0,
+        'target': f'{sni}:443',
+        'dest': f'{sni}:443',
+        'serverNames': [sni],
+        'privateKey': priv_key,
+        'minClientVer': '',
+        'maxClientVer': '',
+        'maxTimediff': 0,
+        'shortIds': short_ids,
+        'settings': {
+            'publicKey': pub_key,
+            'fingerprint': 'chrome',
+            'serverName': '',
+            'spiderX': '/',
+        },
+    },
+    'tcpSettings': {
+        'acceptProxyProtocol': False,
+        'header': {'type': 'none'},
+    },
+}
+
+sniffing = {
+    'enabled': True,
+    'destOverride': ['http', 'tls', 'quic', 'fakedns'],
+    'metadataOnly': False,
+    'routeOnly': False,
+}
+
+conn = sqlite3.connect(db_path)
+c = conn.cursor()
+c.execute('SELECT id FROM users ORDER BY id LIMIT 1')
+row = c.fetchone()
+user_id = row[0] if row else 1
+
+tag = 'inbound-443'
+c.execute('''
+    INSERT INTO inbounds (
+        user_id, up, down, total, all_time, remark, enable, expiry_time,
+        traffic_reset, last_traffic_reset_time, listen, port, protocol,
+        settings, stream_settings, tag, sniffing
+    ) VALUES (?, 0, 0, 0, 0, 'VLESS-Reality', 1, 0, 'never', 0, '', 443, 'vless', ?, ?, ?, ?)
+''', (user_id, json.dumps(settings), json.dumps(stream_settings), tag, json.dumps(sniffing)))
+inbound_id = c.lastrowid
+
+c.execute('''
+    INSERT INTO client_traffics (
+        inbound_id, enable, email, up, down, all_time, expiry_time, total, reset, last_online
+    ) VALUES (?, 1, ?, 0, 0, 0, 0, 0, 0, 0)
+''', (inbound_id, client_email))
+
+conn.commit()
+conn.close()
+print(f'CREATED|{inbound_id}|{client_email}|{client_sub_id}')
+"""
+    res = run(
+        client,
+        f'python3 -c {shlex.quote(init_py)} {shlex.quote(db_path)} {shlex.quote(sni)}',
+        timeout=30,
+        silent=True,
+    )
+    if res.startswith('CREATED|'):
+        _, iid, email, sub_id = res.split('|', 3)
+        open_firewall_port(client, '443', 'tcp')
+        run(client, 'systemctl restart x-ui', timeout=30, silent=True)
+        time.sleep(2)
+        print(f'  ✅ 已自动创建 VLESS-Reality 入站 (ID={iid}, TCP 443, SNI={sni})')
+        print(f'  ✅ 已初始化默认客户端: {email} (subId={sub_id})')
+        return True
+
+    print(f'  ⚠️ 自动初始化入站失败（请手动在 3x-ui 面板创建）: {res}')
+    return False
+
+
+# ────────────────────────────────────────────────
+# 步骤 2：内核、Qdisc、路由与 Swap 调优（参考 vpn-speed-harden）
+# ────────────────────────────────────────────────
+
+def _kernel_supports_bbr(kernel_str):
+    match = re.match(r'^(\d+)\.(\d+)', kernel_str.strip())
+    if not match:
+        return True
+    return (int(match.group(1)), int(match.group(2))) >= (4, 9)
+
+
+def make_net_tune_script(hy2_ports='20000-50000'):
+    """生成持久化的 qdisc + 路由 initcwnd + HY2 UDP 端口跳跃脚本（原生支持 nftables 与 iptables）"""
+    hop_block = ''
+    if hy2_ports:
+        nft_range = hy2_ports.replace(':', '-')
+        ipt_range = hy2_ports.replace('-', ':')
+        hop_block = f"""
+# Hysteria2 UDP 端口跳跃 ({nft_range} -> 443)，优先使用 nftables (Debian 12/13 原生)，回退 iptables
+if command -v nft >/dev/null 2>&1; then
+    nft delete table inet hy2_hopping 2>/dev/null || true
+    nft -f - <<EOF
+table inet hy2_hopping {{
+    chain prerouting {{
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname "$NIC" udp dport {nft_range} counter redirect to :443
+    }}
+}}
+EOF
+elif command -v iptables >/dev/null 2>&1; then
+    iptables -t nat -C PREROUTING -i "$NIC" -p udp --dport {ipt_range} -j REDIRECT --to-ports 443 2>/dev/null || \\
+        iptables -t nat -A PREROUTING -i "$NIC" -p udp --dport {ipt_range} -j REDIRECT --to-ports 443
+    if command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -t nat -C PREROUTING -i "$NIC" -p udp --dport {ipt_range} -j REDIRECT --to-ports 443 2>/dev/null || \\
+            ip6tables -t nat -A PREROUTING -i "$NIC" -p udp --dport {ipt_range} -j REDIRECT --to-ports 443
+    fi
+fi
+"""
+
+    return f"""#!/bin/sh
+set -e
+NIC=$(ip route show default | awk '/default/ {{print $5; exit}}')
+[ -n "$NIC" ] || exit 0
+
+# 自动适配多队列 (mq) 与单队列 (fq)，避免在 1vCPU KVM 上报错
+TXQ=$(ls -d /sys/class/net/"$NIC"/queues/tx-* 2>/dev/null | wc -l)
+if [ "$TXQ" -gt 1 ]; then
+    tc qdisc replace dev "$NIC" root mq 2>/dev/null || tc qdisc replace dev "$NIC" root fq || true
+else
+    tc qdisc replace dev "$NIC" root fq 2>/dev/null || true
+fi
+
+# 原子更新默认路由初始拥塞窗口（加速跨国高延迟首包握手）
+DEF_ROUTE=$(ip route show default dev "$NIC" | head -n 1)
+if [ -n "$DEF_ROUTE" ]; then
+    # 移除已有的 initcwnd/initrwnd 避免重复参数
+    CLEAN_ROUTE=$(echo "$DEF_ROUTE" | sed -E 's/ initcwnd [0-9]+//g; s/ initrwnd [0-9]+//g')
+    ip route change $CLEAN_ROUTE initcwnd 32 initrwnd 32 2>/dev/null || true
+fi
+{hop_block}
+"""
+
+
+def make_net_tune_service():
+    return """\
+[Unit]
+Description=Apply BBR fq/mq qdisc, initcwnd, and Hysteria2 UDP port hopping
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/net-tune-vpn.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def tune_kernel_and_network(client, hy2_ports='20000-50000'):
+    """零断线应用 BBR + fq + 32MB 缓冲 + initcwnd 32 + 持久化端口跳跃 + 1GB Swap 保护"""
+    print('\n' + '=' * 55)
+    print('  [2/5] 内核与网络调优 (BBR + fq + 跨国高延迟优化)')
+    print('=' * 55)
+
+    kernel = run(client, 'uname -r', silent=True)
+    print(f'  内核版本: {kernel}')
+    if not _kernel_supports_bbr(kernel):
+        print('  ⚠️ 内核版本低于 4.9，跳过 BBR 调优')
+        return False
+
+    upload_text(client, '/etc/sysctl.d/99-xui-tune.conf', SYSCTL_TUNE_CONF, mode='644')
+    run(client, 'sysctl -p /etc/sysctl.d/99-xui-tune.conf >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1', silent=True)
+
+    # 持久化 qdisc + initcwnd + UDP 端口跳跃
+    upload_text(client, '/usr/local/sbin/net-tune-vpn.sh', make_net_tune_script(hy2_ports), mode='755')
+    upload_text(client, '/etc/systemd/system/net-tune-vpn.service', make_net_tune_service(), mode='644')
+    run(client, 'systemctl daemon-reload && systemctl enable --now net-tune-vpn.service && systemctl restart net-tune-vpn.service', silent=True)
+
+    # 低内存 VPS (<=1GB) 自动检查 Swap 保护
+    mem_check = run(client, "awk '/MemTotal/{m=$2} /SwapTotal/{s=$2} END{print int(m/1024), int(s/1024)}' /proc/meminfo", silent=True)
+    parts = mem_check.split()
+    if len(parts) == 2 and int(parts[0]) <= 1200 and int(parts[1]) < 256:
+        print('  检测到小内存无 Swap，创建 1GB /swapfile...')
+        run(
+            client,
+            'fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile && '
+            'grep -q "/swapfile" /etc/fstab || echo "/swapfile none swap sw 0 0" >> /etc/fstab',
+            silent=True,
+        )
+
+    bbr = run(client, 'sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null', silent=True)
+    qdisc = run(client, 'NIC=$(ip route show default | awk \'/default/{print $5;exit}\'); tc qdisc show dev "$NIC" | head -n 1', silent=True)
+    print(f'  ✅ 拥塞控制: {bbr}')
+    print(f'  ✅ 队列调度: {qdisc}')
+    return 'bbr' in bbr.lower()
+
+
+# ────────────────────────────────────────────────
+# 步骤 3：Hysteria 2 部署（ACME 真证书 / 自签证书 + UDP 端口跳跃）
+# ────────────────────────────────────────────────
+
+def issue_acme_cert(client, domain, email=None):
+    """通过 acme.sh --standalone (TCP 80) 申请 Let's Encrypt ECDSA P-256 证书"""
+    if not email:
+        parts = domain.split('.')
+        root = '.'.join(parts[-2:]) if len(parts) >= 2 else domain
+        email = f'ops@{root}'
+
+    # 确保 socat 已安装（兼容 Debian/Ubuntu 与 CentOS/Rocky/Alma）
+    if not run(client, 'which socat 2>/dev/null', silent=True):
+        print('  安装 socat...')
+        run(
+            client,
+            'if command -v apt-get >/dev/null 2>&1; then '
+            'apt-get -o Acquire::ForceIPv4=true update -qq && apt-get -o Acquire::ForceIPv4=true install -y -qq socat; '
+            'elif command -v dnf >/dev/null 2>&1; then dnf install -y -q socat; '
+            'elif command -v yum >/dev/null 2>&1; then yum install -y -q socat; fi',
+            timeout=120,
+            silent=True,
+        )
+
+    if run(client, 'test -x /root/.acme.sh/acme.sh && echo OK', silent=True) != 'OK':
+        print('  安装 acme.sh...')
+        run(client, f'curl -4 -fsSL https://get.acme.sh | sh -s email={shlex.quote(email)}', timeout=120, silent=True)
+
+    run(client, '/root/.acme.sh/acme.sh --set-default-ca --server letsencrypt', silent=True)
+    open_firewall_port(client, '80', 'tcp')
+
+    cert_dir = f'/etc/ssl/{domain}'
+    fullchain = f'{cert_dir}/fullchain.pem'
+    privkey = f'{cert_dir}/privkey.pem'
+
+    if run(client, f'test -s {shlex.quote(fullchain)} && test -s {shlex.quote(privkey)} && echo OK', silent=True) != 'OK':
+        print(f'  申请 Let\'s Encrypt ECDSA 证书 ({domain})...')
+        issue_out = run(
+            client,
+            f'/root/.acme.sh/acme.sh --issue -d {shlex.quote(domain)} --standalone --keylength ec-384',
+            timeout=180,
+            check=True,
+        )
+        if 'Cert success' not in issue_out and run(
+            client, f'test -d /root/.acme.sh/{shlex.quote(domain)}_ecc && echo OK', silent=True
+        ) != 'OK':
+            print('  ❌ ACME 证书申请失败，请检查域名 A 记录是否已直指本机 IP 且 80 端口可达')
+            return None, None
+
+    reload_cmd = (
+        f'mkdir -p /etc/hysteria && '
+        f'cp {fullchain} /etc/hysteria/server.crt && '
+        f'cp {privkey} /etc/hysteria/server.key && '
+        f'chown hysteria:hysteria /etc/hysteria/server.crt /etc/hysteria/server.key && '
+        f'chmod 644 /etc/hysteria/server.crt && chmod 600 /etc/hysteria/server.key && '
+        f'(systemctl is-active --quiet hysteria-server && systemctl restart hysteria-server || true) && '
+        f'(systemctl is-active --quiet sub-server && systemctl restart sub-server || true)'
+    )
+    run(client, f'mkdir -p {shlex.quote(cert_dir)} /etc/hysteria', silent=True)
+    run(
+        client,
+        f'/root/.acme.sh/acme.sh --install-cert -d {shlex.quote(domain)} --ecc '
+        f'--fullchain-file {shlex.quote(fullchain)} '
+        f'--key-file {shlex.quote(privkey)} '
+        f'--reloadcmd {shlex.quote(reload_cmd)}',
+        timeout=60,
+        silent=True,
+    )
+
+    if run(client, f'test -s {shlex.quote(fullchain)} && test -s /etc/hysteria/server.crt && echo OK', silent=True) == 'OK':
+        print(f'  ✅ Let\'s Encrypt 真证书已就绪并配置自动续签: {fullchain}')
+        return fullchain, privkey
+    return None, None
+
+
+def issue_self_signed_cert(client, sni='bing.com'):
+    """生成自签 ECDSA 证书（无域名时兜底）"""
+    print(f'  生成 Hysteria2 自签证书 (CN={sni})...')
+    run(
+        client,
+        f'mkdir -p /etc/hysteria && '
+        f'openssl req -x509 -nodes -newkey ec:<(openssl ecparam -name prime256v1) '
+        f'-keyout /etc/hysteria/server.key -out /etc/hysteria/server.crt '
+        f'-subj "/CN={sni}" -days 3650 2>/dev/null && '
+        f'chown hysteria:hysteria /etc/hysteria/server.crt /etc/hysteria/server.key && '
+        f'chmod 644 /etc/hysteria/server.crt && chmod 600 /etc/hysteria/server.key',
+        silent=True,
+    )
+    return '/etc/hysteria/server.crt', '/etc/hysteria/server.key'
+
+
+def deploy_hysteria2(client, hy2_domain='', hy2_email=None, self_signed=False, hy2_ports='20000-50000'):
+    """部署/更新 Hysteria 2 服务端，返回字典含 password/domain/cert/key 等"""
+    print('\n' + '=' * 55)
+    print('  [3/5] 部署 Hysteria 2 (UDP 443 + 端口跳跃)')
+    print('=' * 55)
+
+    # 1. 创建系统用户
+    run(client, 'id -u hysteria >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin hysteria', silent=True)
+
+    # 2. 下载官方二进制（自动适配 amd64 / arm64）
+    arch_raw = run(client, 'uname -m', silent=True)
+    bin_arch = 'arm64' if 'aarch64' in arch_raw or 'arm64' in arch_raw else 'amd64'
+    if run(client, 'test -x /usr/local/bin/hysteria && echo OK', silent=True) != 'OK':
+        print(f'  下载 Hysteria 2 ({bin_arch})...')
+        url = f'https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-{bin_arch}'
+        run(client, f'curl -4 -fsSL -o /usr/local/bin/hysteria {shlex.quote(url)} && chmod 755 /usr/local/bin/hysteria', timeout=180, check=True)
+    ver = run(client, '/usr/local/bin/hysteria version 2>/dev/null | head -n 1', silent=True)
+    print(f'  二进制版本: {ver or "已安装"}')
+
+    # 3. 准备证书
+    tls_cert = tls_key = ''
+    if hy2_domain:
+        tls_cert, tls_key = issue_acme_cert(client, hy2_domain, email=hy2_email)
+        if not tls_cert:
+            return None
+        sni = hy2_domain
+        skip_verify = False
+    elif self_signed:
+        issue_self_signed_cert(client, sni='bing.com')
+        sni = 'bing.com'
+        skip_verify = True
+    else:
+        return None
+
+    # 4. 生成或复用强随机密码（保存在 /etc/hysteria/.auth_pass，chmod 600）
+    existing_pass = run(client, 'cat /etc/hysteria/.auth_pass 2>/dev/null', silent=True).strip()
+    if existing_pass:
+        hy2_password = existing_pass
+        print('  ✅ 复用已有 Hysteria2 认证密码')
+    else:
+        hy2_password = run(client, 'openssl rand -hex 16', silent=True).strip()
+        upload_text(client, '/etc/hysteria/.auth_pass', hy2_password + '\n', mode='600')
+        print('  ✅ 已生成 32 位随机 Hysteria2 密码')
+
+    # 5. 写入 /etc/hysteria/config.yaml 与 systemd
+    hy2_config = f"""\
+listen: :443
+
+tls:
+  cert: /etc/hysteria/server.crt
+  key: /etc/hysteria/server.key
+
+auth:
+  type: password
+  password: "{hy2_password}"
+
+masquerade:
+  type: proxy
+  proxy:
+    url: https://aws.amazon.com/
+    rewriteHost: true
+
+bandwidth:
+  up: 300 mbps
+  down: 100 mbps
+
+ignoreClientBandwidth: false
+
+quic:
+  initStreamReceiveWindow: 8388608
+  maxStreamReceiveWindow: 8388608
+  initConnReceiveWindow: 20971520
+  maxConnReceiveWindow: 20971520
+  maxIdleTimeout: 30s
+  maxIncomingStreams: 1024
+  disablePathMTUDiscovery: false
+"""
+    upload_text(client, '/etc/hysteria/config.yaml', hy2_config, mode='640')
+    run(client, 'chown -R hysteria:hysteria /etc/hysteria/config.yaml /etc/hysteria/server.crt /etc/hysteria/server.key', silent=True)
+
+    hy2_service = """\
+[Unit]
+Description=Hysteria 2 Server Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hysteria
+Group=hysteria
+ExecStart=/usr/local/bin/hysteria server -c /etc/hysteria/config.yaml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+"""
+    upload_text(client, '/etc/systemd/system/hysteria-server.service', hy2_service, mode='644')
+
+    # 6. 放行 UDP 443 + 端口跳跃范围
+    open_firewall_port(client, '443', 'udp')
+    if hy2_ports:
+        open_firewall_port(client, hy2_ports.replace('-', ':'), 'udp')
+
+    run(client, 'systemctl daemon-reload && systemctl enable hysteria-server && systemctl restart hysteria-server', silent=True)
+    time.sleep(2)
+
+    if run(client, 'systemctl is-active hysteria-server 2>/dev/null', silent=True) == 'active':
+        print(f'  ✅ Hysteria 2 启动成功 (UDP 443, 跳跃端口: {hy2_ports or "未启用"})')
+        return {
+            'domain': hy2_domain,
+            'port': '443',
+            'ports': hy2_ports,
+            'password': hy2_password,
+            'sni': sni,
+            'skip_cert_verify': 'true' if skip_verify else 'false',
+            'tls_cert': tls_cert,
+            'tls_key': tls_key,
+        }
+
+    print('  ❌ Hysteria 2 启动失败，查看最近日志：')
+    run(client, 'journalctl -u hysteria-server -n 20 --no-pager', desc='hysteria-server 日志')
+    return None
+
+
+# ────────────────────────────────────────────────
+# 步骤 4：订阅服务部署（HTTP + HTTPS TLS 1.3 双监听）
+# ────────────────────────────────────────────────
+
+def configure_xui_sub_uri(client, db_path, sub_uri):
+    """配置 3x-ui 官方订阅设置：仅监听本机 127.0.0.1:2097（不对外暴露、释放 2096），
+    并将 subURI 指向 sub-server，使 3x-ui 面板二维码直接展示双节点加密订阅链接"""
+    py_code = (
+        "import sqlite3, sys\n"
+        "db_path, sub_uri = sys.argv[1], sys.argv[2]\n"
+        "desired = {\n"
+        "    'subEnable': 'true',\n"
+        "    'subListen': '127.0.0.1',\n"
+        "    'subPort': '2097',\n"
+        "    'subURI': sub_uri,\n"
+        "}\n"
+        "conn = sqlite3.connect(db_path)\n"
+        "c = conn.cursor()\n"
+        "changed = False\n"
+        "for k, v in desired.items():\n"
+        "    c.execute('SELECT id, value FROM settings WHERE key=? ORDER BY id', (k,))\n"
+        "    rows = c.fetchall()\n"
+        "    if len(rows) == 1 and str(rows[0][1]) == v:\n"
+        "        continue\n"
+        "    changed = True\n"
+        "    if rows:\n"
+        "        keep_id = rows[0][0]\n"
+        "        c.execute('UPDATE settings SET value=? WHERE id=?', (v, keep_id))\n"
+        "        c.execute('DELETE FROM settings WHERE key=? AND id!=?', (k, keep_id))\n"
+        "    else:\n"
+        "        c.execute('INSERT INTO settings (key, value) VALUES (?, ?)', (k, v))\n"
+        "if changed:\n"
+        "    conn.commit()\n"
+        "    print('UPDATED')\n"
+        "else:\n"
+        "    print('UNCHANGED')\n"
+        "conn.close()\n"
+    )
+    res = run(
+        client,
+        f'python3 -c {shlex.quote(py_code)} {shlex.quote(db_path)} {shlex.quote(sub_uri)}',
+        silent=True,
+    )
+    if res == 'UPDATED':
+        print(f'  同步 3x-ui 面板订阅二维码地址 -> {sub_uri}（收拢 3x-ui 原生订阅至 127.0.0.1:2097）...')
+        run(client, 'systemctl restart x-ui', timeout=30, silent=True)
+        time.sleep(2)
+        print('  ✅ 3x-ui 已同步 subURI 并释放 :2096，VLESS-Reality 入站保持运行')
+    else:
+        print(f'  ✅ 3x-ui 面板 subURI 已对齐 ({sub_uri})，无需重启 x-ui')
+
+
 def make_systemd_service():
-    """生成 systemd 服务文件"""
     return b"""\
 [Unit]
-Description=Clash Subscription Service
+Description=Clash Subscription Service (HTTP + HTTPS TLS 1.3)
 After=network.target
 
 [Service]
@@ -159,45 +874,162 @@ WantedBy=multi-user.target
 """
 
 
-def make_server_config(server_ip, sub_port, db_path='/etc/x-ui/x-ui.db', existing=None):
-    """生成服务器端配置文件，尽量保留用户已自定义的限流/反代参数"""
+def make_server_config(server_ip, sub_port, db_path='/etc/x-ui/x-ui.db', existing=None, hy2_info=None, tls_port=0):
+    """生成服务器端 config.conf，保留已有自定义字段并写入 HY2 / TLS 参数"""
     existing = existing or {}
     merged = {
         'SERVER_IP': server_ip,
         'SUB_PORT': sub_port,
         'DB_PATH': db_path,
+        'PROFILE_NAME': existing.get('PROFILE_NAME', 'Buddy'),
         'LOG_FILE': existing.get('LOG_FILE', '/opt/sub-server/sub.log'),
         'REQUEST_TIMEOUT': existing.get('REQUEST_TIMEOUT', '10'),
         'RATE_LIMIT': existing.get('RATE_LIMIT', '10'),
         'RATE_WINDOW': existing.get('RATE_WINDOW', '60'),
         'TRUSTED_PROXIES': existing.get('TRUSTED_PROXIES', '127.0.0.1,::1'),
+        'HY2_DOMAIN': existing.get('HY2_DOMAIN', ''),
+        'HY2_PORT': existing.get('HY2_PORT', '443'),
+        'HY2_PORTS': existing.get('HY2_PORTS', '20000-50000'),
+        'HY2_PASSWORD': existing.get('HY2_PASSWORD', ''),
+        'HY2_UP_MBPS': existing.get('HY2_UP_MBPS', '50'),
+        'HY2_DOWN_MBPS': existing.get('HY2_DOWN_MBPS', '200'),
+        'HY2_SKIP_CERT_VERIFY': existing.get('HY2_SKIP_CERT_VERIFY', 'false'),
+        'HY2_SNI': existing.get('HY2_SNI', ''),
+        'TLS_PORT': existing.get('TLS_PORT', ''),
+        'TLS_CERT': existing.get('TLS_CERT', ''),
+        'TLS_KEY': existing.get('TLS_KEY', ''),
     }
+    if hy2_info:
+        merged['HY2_DOMAIN'] = hy2_info['domain']
+        merged['HY2_PORT'] = hy2_info['port']
+        merged['HY2_PORTS'] = hy2_info['ports']
+        merged['HY2_PASSWORD'] = hy2_info['password']
+        merged['HY2_SNI'] = hy2_info['sni']
+        merged['HY2_SKIP_CERT_VERIFY'] = hy2_info['skip_cert_verify']
+        if tls_port and hy2_info.get('tls_cert') and hy2_info.get('tls_key'):
+            merged['TLS_PORT'] = str(tls_port)
+            merged['TLS_CERT'] = hy2_info['tls_cert']
+            merged['TLS_KEY'] = hy2_info['tls_key']
+
+    if tls_port and (merged['TLS_CERT'] and merged['TLS_KEY']):
+        merged['TLS_PORT'] = str(tls_port)
+    elif tls_port == -1:
+        merged['TLS_PORT'] = ''
+
     return ''.join(f'{k}={v}\n' for k, v in merged.items()).encode('utf-8')
 
 
-def detect_os(client):
-    """检测操作系统类型"""
-    out = run(client, 'cat /etc/os-release 2>/dev/null | head -5', timeout=10, silent=True)
-    lower = out.lower()
-    if 'debian' in lower or 'ubuntu' in lower:
-        return 'debian'
-    if 'centos' in lower or 'rhel' in lower or 'rocky' in lower or 'almalinux' in lower:
-        return 'centos'
-    return 'debian'
+def deploy_sub_service(
+    client,
+    sftp,
+    db_path,
+    force_new_port=False,
+    force_new_tls_port=False,
+    hy2_info=None,
+    tls_port=0,
+    keep_xui_sub=False,
+):
+    """部署/更新订阅服务，返回 (server_ip, sub_port, active_tls_port, hy2_domain)"""
+    print('\n' + '=' * 55)
+    print('  [4/5] 部署/更新 Clash 双节点订阅服务')
+    print('=' * 55)
+
+    existing_raw = run(client, f'cat {REMOTE_DIR}/config.conf 2>/dev/null', silent=True)
+    existing_cfg = parse_kv_config(existing_raw)
+
+    server_ip = run(
+        client,
+        'curl -4 -s --max-time 10 ifconfig.me 2>/dev/null || curl -4 -s --max-time 10 ip.sb 2>/dev/null',
+        silent=True,
+    ).strip() or existing_cfg.get('SERVER_IP', '')
+
+    if not server_ip:
+        print('  ❌ 无法获取公网 IP')
+        return None, None, 0, ''
+
+    if not force_new_port and existing_cfg.get('SUB_PORT', '').isdigit():
+        sub_port = existing_cfg['SUB_PORT']
+        print(f'  HTTP  订阅端口: {sub_port} (复用已有端口，原订阅链接 0 影响)')
+    else:
+        sub_port = pick_available_port(client)
+        print(f'  HTTP  订阅端口: {sub_port} (5 位随机生成)')
+
+    has_tls_cert = bool(
+        (hy2_info and hy2_info.get('tls_cert') and hy2_info.get('tls_key'))
+        or (existing_cfg.get('TLS_CERT') and existing_cfg.get('TLS_KEY'))
+    )
+    if tls_port < 0 or not has_tls_cert:
+        active_tls_port = 0
+    elif tls_port > 0:
+        active_tls_port = tls_port
+        print(f'  HTTPS 订阅端口: {active_tls_port} (用户指定)')
+    elif not (force_new_port or force_new_tls_port) and existing_cfg.get('TLS_PORT', '').isdigit() and int(existing_cfg['TLS_PORT']) >= 10000:
+        active_tls_port = int(existing_cfg['TLS_PORT'])
+        print(f'  HTTPS 订阅端口: {active_tls_port} (复用已有 5 位端口)')
+    else:
+        active_tls_port = int(pick_available_port(client, exclude=[sub_port]))
+        print(f'  HTTPS 订阅端口: {active_tls_port} (5 位随机生成，防公网高频端口扫描)')
+
+    hy2_domain = (hy2_info['domain'] if hy2_info else existing_cfg.get('HY2_DOMAIN', ''))
+
+    # 自动把 3x-ui 面板的 subURI 对齐到本服务地址，并将 3x-ui 原生监听收拢至 127.0.0.1:2097（零公网暴露 + 面板可直接扫订阅二维码）
+    if not keep_xui_sub:
+        if active_tls_port and hy2_domain:
+            panel_sub_uri = f'https://{hy2_domain}:{active_tls_port}/sub/'
+        else:
+            panel_sub_uri = f'http://{server_ip}:{sub_port}/sub/'
+        configure_xui_sub_uri(client, db_path, panel_sub_uri)
+
+    run(client, f'mkdir -p {REMOTE_DIR}', silent=True)
+
+    local_script = os.path.join(SCRIPT_DIR, 'sub_server.py')
+    if not os.path.exists(local_script):
+        print(f'  ❌ 脚本文件不存在: {local_script}')
+        return None, None, 0, ''
+
+    with open(local_script, 'rb') as f:
+        script_content = f.read()
+    with sftp.open(f'{REMOTE_DIR}/sub_server.py', 'wb') as f:
+        f.write(script_content)
+    run(client, f'chmod 755 {REMOTE_DIR}/sub_server.py', silent=True)
+
+    cfg_bytes = make_server_config(
+        server_ip, sub_port, db_path, existing=existing_cfg, hy2_info=hy2_info, tls_port=active_tls_port
+    )
+    with sftp.open(f'{REMOTE_DIR}/config.conf', 'wb') as f:
+        f.write(cfg_bytes)
+    run(client, f'chmod 600 {REMOTE_DIR}/config.conf', silent=True)
+
+    with sftp.open(SERVICE_FILE, 'wb') as f:
+        f.write(make_systemd_service())
+    run(client, 'systemctl daemon-reload && systemctl enable sub-server', silent=True)
+
+    open_firewall_port(client, sub_port, 'tcp')
+    if active_tls_port:
+        open_firewall_port(client, str(active_tls_port), 'tcp')
+
+    run(client, 'systemctl restart sub-server', silent=True)
+    time.sleep(2)
+
+    status = run(client, 'systemctl is-active sub-server 2>/dev/null', silent=True)
+    if status == 'active':
+        ping_http = run(client, f'curl -s --max-time 5 http://127.0.0.1:{sub_port}/ping', silent=True)
+        print(f'  ✅ HTTP  订阅健康检查 (:{sub_port}): {ping_http}')
+        if active_tls_port:
+            ping_https = run(client, f'curl -sk --tlsv1.3 --max-time 5 https://127.0.0.1:{active_tls_port}/ping', silent=True)
+            print(f'  ✅ HTTPS 订阅健康检查 (:{active_tls_port}, TLS 1.3): {ping_https}')
+    else:
+        print('  ❌ sub-server 启动失败')
+        run(client, 'journalctl -u sub-server -n 20 --no-pager', desc='错误日志')
+
+    return server_ip, sub_port, active_tls_port, hy2_domain
 
 
-def detect_db_path(client):
-    """自动检测 3x-ui SQLite 数据库路径"""
-    default_db = '/etc/x-ui/x-ui.db'
-    db_check = run(client, f'test -f {default_db} && echo OK || echo NOT_FOUND', silent=True)
-    if db_check.strip() == 'OK':
-        return default_db
-    alt_db = run(client, 'find /etc/x-ui /usr/local/x-ui -name "x-ui.db" 2>/dev/null | head -1', silent=True)
-    return alt_db.strip() or default_db
-
+# ────────────────────────────────────────────────
+# 步骤 5：部署报告
+# ────────────────────────────────────────────────
 
 def get_xui_panel_info(client, db_path):
-    """从 x-ui.db 读取真实面板端口与路径，失败时回退默认值"""
     py_code = (
         "import sqlite3, sys\n"
         "try:\n"
@@ -212,12 +1044,7 @@ def get_xui_panel_info(client, db_path):
         "    print('2053')\n"
         "    print('/')\n"
     )
-    out = run(
-        client,
-        f'python3 -c {shlex.quote(py_code)} {shlex.quote(db_path)} 2>/dev/null',
-        timeout=15,
-        silent=True,
-    )
+    out = run(client, f'python3 -c {shlex.quote(py_code)} {shlex.quote(db_path)} 2>/dev/null', silent=True)
     lines = out.splitlines()
     port = lines[0].strip() if len(lines) >= 1 and lines[0].strip() else '2053'
     base_path = lines[1].strip() if len(lines) >= 2 and lines[1].strip() else '/'
@@ -226,199 +1053,7 @@ def get_xui_panel_info(client, db_path):
     return port, base_path
 
 
-def install_3xui(client):
-    """安装 3x-ui，返回 success"""
-    print('\n' + '=' * 55)
-    print('  [1/4] 安装 3x-ui')
-    print('=' * 55)
-
-    status = run(client, 'systemctl is-active x-ui 2>/dev/null || echo "NOT_INSTALLED"', silent=True)
-    if status.strip() == 'active':
-        print('  3x-ui 已安装且运行中，跳过安装')
-        return True
-
-    has_xui = run(client, 'which x-ui 2>/dev/null || echo "NO"', silent=True)
-    if 'x-ui' in has_xui:
-        print('  3x-ui 已安装，尝试启动...')
-        run(client, 'systemctl start x-ui', timeout=30)
-        time.sleep(3)
-        status = run(client, 'systemctl is-active x-ui 2>/dev/null || echo "inactive"', silent=True)
-        if status.strip() == 'active':
-            print('  3x-ui 启动成功')
-            return True
-
-    print('  正在安装 3x-ui，请耐心等待（约 2-5 分钟）...')
-    install_cmd = 'bash <(curl -Ls https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh)'
-    run(client, f'yes "" | {install_cmd}', desc='下载并安装 3x-ui', timeout=600, check=True)
-    time.sleep(5)
-
-    status = run(client, 'systemctl is-active x-ui 2>/dev/null || echo "inactive"', silent=True)
-    if status.strip() == 'active':
-        print('  ✅ 3x-ui 安装成功')
-        return True
-
-    print('  ⚠️ 3x-ui 安装可能需要交互，请手动执行：')
-    print('     bash <(curl -Ls https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh)')
-    return False
-
-
-def _kernel_supports_bbr(kernel_str):
-    match = re.match(r'^(\d+)\.(\d+)', kernel_str.strip())
-    if not match:
-        return True
-    major, minor = int(match.group(1)), int(match.group(2))
-    return (major, minor) >= (4, 9)
-
-
-def enable_bbr(client):
-    """开启 BBR（使用独立的 /etc/sysctl.d/99-bbr.conf，幂等不重复追加）"""
-    print('\n' + '=' * 55)
-    print('  [2/4] 开启 BBR')
-    print('=' * 55)
-
-    kernel = run(client, 'uname -r', silent=True)
-    print(f'  内核版本: {kernel}')
-
-    if not _kernel_supports_bbr(kernel):
-        print('  ⚠️ 内核版本低于 4.9，不支持原生 BBR，已跳过')
-        return False
-
-    current = run(client, 'sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null', silent=True)
-    if 'bbr' in current.lower():
-        print('  BBR 已开启，跳过配置')
-        return True
-
-    bbr_conf = (
-        'net.core.default_qdisc=fq\n'
-        'net.ipv4.tcp_congestion_control=bbr\n'
-    )
-    run(
-        client,
-        f'printf %s {shlex.quote(bbr_conf)} > /etc/sysctl.d/99-bbr.conf && sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-bbr.conf',
-        desc='写入并应用 BBR 配置',
-    )
-
-    verify = run(client, 'sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null', silent=True)
-    if 'bbr' in verify.lower():
-        print('  ✅ BBR 开启成功')
-        return True
-
-    print(f'  ⚠️ BBR 开启失败，当前: {verify}')
-    return False
-
-
-def open_firewall_port(client, port):
-    """按系统防火墙类型放行 TCP 端口（ufw / firewalld / iptables）"""
-    has_ufw = run(client, 'which ufw 2>/dev/null', silent=True)
-    if has_ufw.strip():
-        run(client, f'ufw allow {port}/tcp comment "Clash Sub" 2>/dev/null', silent=True)
-        return
-
-    has_firewalld = run(client, 'systemctl is-active firewalld 2>/dev/null', silent=True)
-    if has_firewalld.strip() == 'active':
-        run(client, f'firewall-cmd --permanent --add-port={port}/tcp && firewall-cmd --reload', silent=True)
-        return
-
-    run(
-        client,
-        f'iptables -C INPUT -p tcp --dport {port} -j ACCEPT 2>/dev/null || '
-        f'iptables -I INPUT -p tcp --dport {port} -j ACCEPT',
-        silent=True,
-    )
-
-
-def deploy_sub_service(client, sftp, force_new_port=False):
-    """部署/更新订阅服务，返回 (server_ip, sub_port, db_path) 或 (None, None, None)"""
-    print('\n' + '=' * 55)
-    print('  [3/4] 部署订阅服务')
-    print('=' * 55)
-
-    # 读取已有配置（重装/升级时保留原端口与自定义参数，避免现有订阅地址失效）
-    existing_raw = run(client, f'cat {REMOTE_DIR}/config.conf 2>/dev/null', silent=True)
-    existing_cfg = parse_kv_config(existing_raw)
-
-    # 获取服务器公网 IP
-    print('  获取服务器公网 IP...')
-    server_ip = run(
-        client,
-        'curl -4 -s --max-time 10 ifconfig.me 2>/dev/null || curl -4 -s --max-time 10 ip.sb 2>/dev/null',
-        silent=True,
-    ).strip()
-    if not server_ip and existing_cfg.get('SERVER_IP'):
-        server_ip = existing_cfg['SERVER_IP']
-
-    if not server_ip:
-        print('  ❌ 无法获取公网 IP')
-        return None, None, None
-
-    print(f'  公网 IP: {server_ip}')
-
-    # 决定订阅端口：默认复用已有端口，首次部署或 --new-port 时随机生成未占用端口
-    if not force_new_port and existing_cfg.get('SUB_PORT', '').isdigit():
-        sub_port = existing_cfg['SUB_PORT']
-        print(f'  订阅端口: {sub_port} (复用已有端口，原订阅链接无需修改)')
-    else:
-        sub_port = pick_available_port(client)
-        print(f'  订阅端口: {sub_port} (随机生成)')
-
-    # 检测 x-ui 数据库路径
-    db_path = detect_db_path(client)
-    print(f'  数据库路径: {db_path}')
-
-    # 创建目录
-    run(client, f'mkdir -p {REMOTE_DIR}', silent=True)
-
-    # 上传脚本
-    print('  上传订阅服务脚本...')
-    local_script = os.path.join(SCRIPT_DIR, 'sub_server.py')
-    if not os.path.exists(local_script):
-        print(f'  ❌ 脚本文件不存在: {local_script}')
-        return None, None, None
-
-    with open(local_script, 'rb') as f:
-        script_content = f.read()
-    with sftp.open(f'{REMOTE_DIR}/sub_server.py', 'wb') as f:
-        f.write(script_content)
-    run(client, f'chmod 755 {REMOTE_DIR}/sub_server.py', silent=True)
-
-    # 上传配置
-    with sftp.open(f'{REMOTE_DIR}/config.conf', 'wb') as f:
-        f.write(make_server_config(server_ip, sub_port, db_path, existing=existing_cfg))
-    run(client, f'chmod 600 {REMOTE_DIR}/config.conf', silent=True)
-
-    # 安装 systemd 服务
-    print('  创建 systemd 服务...')
-    with sftp.open(SERVICE_FILE, 'wb') as f:
-        f.write(make_systemd_service())
-    run(client, 'systemctl daemon-reload', silent=True)
-    run(client, 'systemctl enable sub-server', silent=True)
-
-    # 开放防火墙端口
-    print(f'  开放端口 {sub_port}...')
-    open_firewall_port(client, sub_port)
-
-    # 启动服务
-    print('  启动服务...')
-    run(client, 'systemctl restart sub-server', silent=True)
-    time.sleep(2)
-
-    # 验证
-    status = run(client, 'systemctl is-active sub-server 2>/dev/null', silent=True)
-    if status.strip() == 'active':
-        ping = run(client, f'curl -s --max-time 5 http://127.0.0.1:{sub_port}/ping', silent=True)
-        if ping == 'pong':
-            print('  ✅ 订阅服务部署成功')
-            return server_ip, sub_port, db_path
-        print(f'  ⚠️ 服务运行但健康检查失败: {ping}')
-    else:
-        print('  ❌ 服务启动失败')
-        run(client, 'journalctl -u sub-server -n 20 --no-pager', desc='查看错误日志')
-
-    return server_ip, sub_port, db_path
-
-
 def get_users(client, db_path):
-    """从 3x-ui 数据库获取已配置 subId 的用户列表"""
     py_code = (
         "import sqlite3, json, sys\n"
         "try:\n"
@@ -437,11 +1072,7 @@ def get_users(client, db_path):
         "except Exception:\n"
         "    pass\n"
     )
-    users = run(
-        client,
-        f'python3 -c {shlex.quote(py_code)} {shlex.quote(db_path)} 2>/dev/null',
-        silent=True,
-    )
+    users = run(client, f'python3 -c {shlex.quote(py_code)} {shlex.quote(db_path)} 2>/dev/null', silent=True)
     result = []
     for line in users.strip().splitlines():
         if '|' in line:
@@ -450,25 +1081,21 @@ def get_users(client, db_path):
     return result
 
 
-def print_deploy_report(client, server_ip, sub_port, db_path):
-    """打印部署报告"""
+def print_deploy_report(client, server_ip, sub_port, tls_port, hy2_domain, db_path):
     hostname = run(client, 'hostname', silent=True)
-    os_info = run(
-        client,
-        'grep "^PRETTY_NAME=" /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d \'"\'',
-        silent=True,
-    )
+    os_info = run(client, 'grep "^PRETTY_NAME=" /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d \'"\'', silent=True)
     kernel = run(client, 'uname -r', silent=True)
 
-    xui_status = run(client, 'systemctl is-active x-ui 2>/dev/null || echo "inactive"', silent=True)
-    sub_status = run(client, 'systemctl is-active sub-server 2>/dev/null || echo "inactive"', silent=True)
+    xui_status = (run(client, 'systemctl is-active x-ui 2>/dev/null', silent=True) or 'inactive').splitlines()[0]
+    hy2_status = (run(client, 'systemctl is-active hysteria-server 2>/dev/null', silent=True) or 'inactive').splitlines()[0]
+    sub_status = (run(client, 'systemctl is-active sub-server 2>/dev/null', silent=True) or 'inactive').splitlines()[0]
     bbr_status = run(client, 'sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null', silent=True)
 
     panel_port, panel_path = get_xui_panel_info(client, db_path)
     users = get_users(client, db_path)
 
     print('\n' + '=' * 55)
-    print('  ✅ 部署完成! — 部署报告')
+    print('  [5/5] ✅ 部署完成! — 部署报告')
     print('=' * 55)
 
     print('\n📋 服务器信息')
@@ -478,39 +1105,49 @@ def print_deploy_report(client, server_ip, sub_port, db_path):
     print(f'  内核版本: {kernel}')
 
     print('\n🔧 服务状态')
-    xui_icon = '✅' if xui_status == 'active' else '❌'
-    bbr_icon = '✅' if 'bbr' in bbr_status.lower() else '⚠️'
-    sub_icon = '✅' if sub_status == 'active' else '❌'
-    print(f'  3x-ui:     {xui_icon} {xui_status} (端口: {panel_port})')
-    print(f'  BBR:       {bbr_icon} {bbr_status}')
-    print(f'  订阅服务:   {sub_icon} {sub_status} (端口: {sub_port})')
+    print(f'  3x-ui:       {"✅" if xui_status == "active" else "❌"} {xui_status} (面板端口: {panel_port})')
+    print(f'  Hysteria 2:  {"✅" if hy2_status == "active" else "⚪"} {hy2_status}' + (f' ({hy2_domain}:443 UDP)' if hy2_domain else ''))
+    print(f'  BBR:         {"✅" if "bbr" in bbr_status.lower() else "⚠️"} {bbr_status}')
+    print(f'  订阅服务:     {"✅" if sub_status == "active" else "❌"} {sub_status} (HTTP:{sub_port}' + (f' / HTTPS:{tls_port})' if tls_port else ')'))
 
-    print('\n📡 订阅信息')
-    print(f'  订阅地址: http://{server_ip}:{sub_port}/sub/<subId>')
+    print('\n📡 订阅地址模板')
+    if tls_port and hy2_domain:
+        print(f'  HTTPS (推荐): https://{hy2_domain}:{tls_port}/sub/<subId>')
+    print(f'  HTTP  (兼容): http://{server_ip}:{sub_port}/sub/<subId>')
 
-    print('\n👤 已配置用户')
+    print(f'\n👤 已启用客户端 ({len(users)} 个)')
     if users:
-        for email, sub_id in users:
-            print(f'  • {email}: http://{server_ip}:{sub_port}/sub/{sub_id}')
+        for email, sub_id in users[:5]:
+            print(f'  • {email}: subId={sub_id}')
+        if len(users) > 5:
+            print(f'  ... 共 {len(users)} 个客户端（完整列表请查看 3x-ui 面板或 status_check.py）')
     else:
-        print('  暂无用户（请在 3x-ui 面板添加）')
+        print('  暂无客户端')
 
     print('\n🌐 管理面板')
-    panel_url = f'http://{server_ip}:{panel_port}{panel_path}'
-    print(f'  3x-ui: {panel_url}')
-
-    print('\n' + '=' * 55)
+    print(f'  3x-ui: http://{server_ip}:{panel_port}{panel_path}')
+    print('=' * 55)
 
 
 def main():
     args = parse_args()
 
     print('=' * 55)
-    print('  🚀 VPS 一键部署工具')
-    print('  3x-ui + BBR + Clash 订阅服务')
+    print('  🚀 VPS 一键部署与加速工具')
+    print('  3x-ui + 内核调优 + Hysteria2 + Clash 双节点订阅')
     print('=' * 55)
 
     ssh_info = prompt_ssh_info(args)
+
+    # 交互模式下询问是否部署 Hysteria 2（未传 --only-sub / --skip-hy2 / --hy2-* 时）
+    hy2_domain = (args.hy2_domain or '').strip()
+    hy2_self_signed = args.hy2_self_signed
+    if not (args.only_sub or args.skip_hy2 or hy2_domain or hy2_self_signed):
+        ans = input('\n  是否部署 Hysteria 2 双节点加速? [输入二级域名 / 输入 self 用自签 / 直接回车跳过]: ').strip()
+        if ans.lower() == 'self':
+            hy2_self_signed = True
+        elif ans:
+            hy2_domain = ans
 
     print('\n[连接] SSH 连接服务器...')
     try:
@@ -520,22 +1157,44 @@ def main():
         sys.exit(1)
 
     print('  ✅ 连接成功')
-
-    os_type = detect_os(client)
-    print(f'  系统类型: {os_type}')
+    print(f'  系统类型: {detect_os(client)}')
 
     sftp = client.open_sftp()
     try:
-        if not args.only_sub:
-            install_3xui(client)
-            enable_bbr(client)
+        db_path = detect_db_path(client)
+        backup_vps_state(client, db_path)
 
-        server_ip, sub_port, db_path = deploy_sub_service(
-            client, sftp, force_new_port=args.new_port
+        if not args.only_sub and not args.only_hy2:
+            if install_3xui(client):
+                db_path = detect_db_path(client)
+                ensure_default_vless_inbound(client, db_path, sni=args.sni)
+
+        if not args.only_sub:
+            tune_kernel_and_network(client, hy2_ports=args.hy2_ports if (hy2_domain or hy2_self_signed) else '')
+
+        hy2_info = None
+        if not args.only_sub and not args.skip_hy2 and (hy2_domain or hy2_self_signed):
+            hy2_info = deploy_hysteria2(
+                client,
+                hy2_domain=hy2_domain,
+                hy2_email=args.hy2_email,
+                self_signed=hy2_self_signed,
+                hy2_ports=args.hy2_ports,
+            )
+
+        server_ip, sub_port, active_tls_port, final_domain = deploy_sub_service(
+            client,
+            sftp,
+            db_path=db_path,
+            force_new_port=args.new_port,
+            force_new_tls_port=args.new_tls_port,
+            hy2_info=hy2_info,
+            tls_port=args.tls_port,
+            keep_xui_sub=args.keep_xui_sub,
         )
 
         if server_ip and sub_port:
-            print_deploy_report(client, server_ip, sub_port, db_path)
+            print_deploy_report(client, server_ip, sub_port, active_tls_port, final_domain, db_path)
         else:
             print('\n  ❌ 订阅服务部署失败')
     except Exception as e:

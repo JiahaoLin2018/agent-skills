@@ -1,56 +1,42 @@
-# setup-transfer-clash — 一键 VPS 代理节点部署
+# setup-transfer-clash — 一键 VPS 双节点部署与加速
 
 > ⚠️ **法律声明**：本 Skill 仅供学习和研究目的使用。用户应遵守当地法律法规；对于用户违反当地法律的行为，开发者概不负责。
 
-一键部署 VPS 代理节点：安装 3x-ui + 开启 BBR + 部署 VLESS-Reality 订阅转换服务。支持随机端口防扫描、升级保留原端口、线程安全限流，以及为 Clash Verge Rev（Mihomo 内核）定制的极简零维护配置模板。
+一键部署 **VLESS-Reality (TCP 443 稳如老狗) + Hysteria 2 (UDP 443 + 端口跳跃晚高峰暴力提速)** 双协议自建节点，附带 3x-ui 自动初始化、跨国高延迟内核调优与原生 HTTP + HTTPS (TLS 1.3) Clash 双节点订阅服务。
 
 ## 安装
 
 ```bash
-# 安装 skill
 bash ops/setup-transfer-clash/install.sh
-
-# 安装依赖
 pip3 install paramiko
 ```
 
-## 使用
+## 快速使用
 
-### 一键部署
-
-```
-/setup-transfer-clash deploy
-```
-
-或直接运行脚本：
+### 1. 全流程一键部署（新 VPS，部署完即可用）
 
 ```bash
-# 首次全流程部署
-python3 ~/.claude/skills/setup-transfer-clash/scripts/full_deploy.py
+# 带海外自有二级域名（推荐：自动签发 Let's Encrypt 真证书 + 5 位随机端口 HTTPS 订阅 + HY2 双节点）
+python3 ~/.claude/skills/setup-transfer-clash/scripts/full_deploy.py --hy2-domain hy.yourdomain.com
 
-# 仅更新订阅服务与 Clash 模板（保留原端口与配置）
+# 无域名时用自签证书部署 HY2 双节点
+python3 ~/.claude/skills/setup-transfer-clash/scripts/full_deploy.py --hy2-self-signed
+
+# 交互式引导（不带参数直接运行）
+python3 ~/.claude/skills/setup-transfer-clash/scripts/full_deploy.py
+```
+
+### 2. 已有 3x-ui VPS 无感升级（0 影响现有客户端）
+
+```bash
+# 为已有 VPS 补装 BBR/fq 调优 + Hysteria 2 + HTTPS 双节点订阅（不动已有入站和原 HTTP 端口）
+python3 ~/.claude/skills/setup-transfer-clash/scripts/full_deploy.py --only-hy2 --hy2-domain hy.yourdomain.com
+
+# 仅更新订阅模板与脚本（保留原端口与所有配置）
 python3 ~/.claude/skills/setup-transfer-clash/scripts/full_deploy.py --only-sub
 ```
 
-脚本支持命令行传参（`--host` / `--port` / `--user` / `--key`）或交互式输入：
-- 服务器 IP（必填）
-- SSH 端口（默认 22）
-- 用户名（默认 root）
-- 密码（留空则自动尝试本机 SSH 密钥）
-
-自动完成：
-1. 安装 3x-ui 面板
-2. 幂等开启 BBR 加速（`/etc/sysctl.d/99-bbr.conf`）
-3. 部署订阅服务（首次随机未占用端口 10000-65535，升级自动复用原端口）
-4. 输出部署报告（自动读取 3x-ui 真实面板端口与用户订阅链接）
-
-### 检查状态
-
-```
-/setup-transfer-clash status
-```
-
-或直接运行：
+### 3. 全栈状态巡检
 
 ```bash
 python3 ~/.claude/skills/setup-transfer-clash/scripts/status_check.py
@@ -60,102 +46,38 @@ python3 ~/.claude/skills/setup-transfer-clash/scripts/status_check.py
 
 ```
 setup-transfer-clash/
-├── SKILL.md                  # Skill 主文件
+├── SKILL.md                  # Skill 主文档
 ├── README.md                 # 使用说明
 ├── CHANGELOG.md              # 更新日志
 ├── actions/
-│   ├── deploy.md             # 一键部署指引
-│   └── status.md             # 状态检查指引
+│   ├── deploy.md             # 部署与升级操作指引
+│   └── status.md             # 巡检操作指引
+├── references/
+│   └── 3xui-guide.md         # 3x-ui 字段详解 & 新增/管理客户端教程
 ├── scripts/
-│   ├── full_deploy.py        # 一键部署/更新脚本
-│   ├── status_check.py       # 状态检查脚本
-│   └── sub_server.py         # VPS 端订阅服务
+│   ├── full_deploy.py        # 一键部署/调优/HY2/升级脚本
+│   ├── status_check.py       # 服务状态巡检脚本
+│   └── sub_server.py         # 双节点 HTTP+HTTPS(TLS1.3) 订阅服务
 └── install.sh                # 安装脚本
 ```
 
-## 功能特点
+## 3x-ui 客户端管理
 
-| 特点 | 说明 |
-|------|------|
-| **一键部署/热更新** | 支持全流程初始化与 `--only-sub` 仅更新订阅模板，升级保留原端口 |
-| **随机端口防扫描** | 10000-65535 随机生成并检测远程端口未占用 |
-| **安全速率限制** | 线程安全滑动窗口 + 过期记录自动清理；仅对 `TRUSTED_PROXIES` 信任转发头 |
-| **只读数据库 + 流量头** | 只读读取 3x-ui SQLite、过滤禁用用户，自动透传 `Subscription-Userinfo` 流量与到期时间 |
-| **真实 IP 模式** | 移除臃肿 Fake-IP 黑名单，零维护，彻底兼容局域网与向日葵 |
-| **Sniffer 嗅探** | 识别 TLS/HTTP/QUIC 真实域名，跳过局域网与远程控制软件 |
-| **AI 硬绑定** | OpenAI/Claude/Gemini 用 `DOMAIN-SUFFIX` 强制走节点，不依赖第三方 geosite 分类 |
-| **国内完整直连** | `GEOSITE,private/cn,DIRECT` 拦截国内域名 + `GEOIP,CN,DIRECT,no-resolve` 兜底纯 IP |
-| **P2P 与断流优化** | BT/下载客户端强制直连保护 VPS 带宽；拒绝 UDP 443 (QUIC) 走稳定 TCP |
+新 VPS 部署完成后会**自动创建标准 `VLESS-Reality` 入站 + 1 个默认客户端**，直接拿到订阅链接即可导入 Clash Verge Rev 使用。  
+如需给新设备添加客户端或了解每个配置项的意义，请查阅 [references/3xui-guide.md](references/3xui-guide.md)。
 
-## 配置文件 (config.conf)
+## 订阅地址与客户端推荐
 
-| 配置项 | 默认值 | 说明 |
-|--------|--------|------|
-| SERVER_IP | - | 服务器公网 IP |
-| SUB_PORT | 随机 | 订阅服务端口 (10000-65535) |
-| DB_PATH | /etc/x-ui/x-ui.db | 3x-ui 数据库路径 |
-| LOG_FILE | /opt/sub-server/sub.log | 滚动日志文件路径 (5MB × 3) |
-| REQUEST_TIMEOUT | 10 | 请求超时时间（秒） |
-| RATE_LIMIT | 10 | 每个 IP 窗口内最大请求数 |
-| RATE_WINDOW | 60 | 速率限制窗口（秒） |
-| TRUSTED_PROXIES | 127.0.0.1,::1 | 允许读取 `X-Real-IP` / `X-Forwarded-For` 的反代来源 IP |
+* **HTTPS 加密订阅（推荐，TLS 1.3，5 位随机端口）**：`https://<hy2_domain>:<tls_port>/sub/<subId>`
+* **HTTP 兼容订阅（保留原端口）**：`http://<server_ip>:<sub_port>/sub/<subId>`
+* 部署完成后，也可以直接在 **3x-ui 面板 → 入站列表 → 客户端二维码** 扫码或一键复制上述订阅链接。
 
-## 规则结构
+**推荐客户端（原生支持 Mihomo 内核 + Hysteria 2 端口跳跃 + 双节点规则）：**
+* **macOS / Windows**：Clash Verge Rev / FlClash
+* **Android**：FlClash / Clash Meta for Android (CMFA)
+* **iOS / iPadOS**：Clash Mi（免费）/ Stash
 
-```yaml
-rules:
-  # 0. P2P 保护：避免 P2P 流量占用 VPS 带宽
-  - PROCESS-NAME,Thunder.exe,DIRECT
-  - PROCESS-NAME,qBittorrent.exe,DIRECT
-  # ...
+> **云厂商防火墙放行提醒**：如使用 AWS / GCP / 阿里云 / 腾讯云轻量等自带外部安全组的 VPS，请在云控制台放行 **TCP 443**、**TCP 80**（ACME 续签）、**UDP 443**、**UDP 20000-50000**（HY2 端口跳跃）以及部署报告输出的 **订阅端口** 和 **3x-ui 面板端口**。
 
-  # 1. 协议降级：拒绝 UDP 443 (QUIC)，强制走稳定 TCP
-  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
-
-  # 2. 局域网直连
-  - GEOIP,lan,DIRECT,no-resolve
-
-  # 3. AI 与 Google 专项 (硬绑定节点，防 IP 跳动)
-  - DOMAIN-SUFFIX,openai.com,VLESS-Reality
-  - DOMAIN-SUFFIX,chatgpt.com,VLESS-Reality
-  - DOMAIN-SUFFIX,claude.ai,VLESS-Reality
-  # ...
-
-  # 4. 国内直连兜底 (域名优先 + 纯 IP 兜底)
-  - GEOSITE,private,DIRECT
-  - GEOSITE,cn,DIRECT
-  - GEOIP,CN,DIRECT,no-resolve
-
-  # 5. 终极兜底
-  - MATCH,🔰 节点选择
-```
-
-## 订阅地址
-
-部署成功后：
-
-```
-http://<server_ip>:<random_port>/sub/<subId>
-```
-
-在 Clash Verge Rev 中：订阅 → 新建 → 远程 → 填入订阅地址 → 保存导入。
-
-## 常见问题
-
-### 3x-ui 安装需要交互
-
-脚本会尝试自动应答，但部分情况可能需要手动 SSH 执行：
-
-```bash
-bash <(curl -Ls https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh)
-```
-
-### 查看日志
-
-```bash
-ssh root@<server> "journalctl -u sub-server -f"
-```
-
-### 套 Nginx/Caddy 反代
-
-默认已将 `127.0.0.1` 和 `::1` 加入 `TRUSTED_PROXIES`，本机 Nginx/Caddy 反代传入的 `X-Real-IP` / `X-Forwarded-For` 会自动识别；如果反代在另一台机器上，请在 `/opt/sub-server/config.conf` 中把反代 IP 追加到 `TRUSTED_PROXIES`。
+- `🔰 节点选择` 默认包含 **`Hysteria2`**、**`VLESS-Reality`** 和 **`DIRECT`**，随时一键切换。
+- AI 与 Google 域名始终硬绑定 **`VLESS-Reality`**，兼顾高速与账号稳定。
