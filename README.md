@@ -17,7 +17,8 @@
 | [token-tracker](./general/token-tracker/) | general | token 追踪 | `tt daily/weekly/sessions` 等命令查看历史 token 用量与费用报告（pip 包） | ✅ |
 | [synthesize-prd](./product/synthesize-prd/) | product | PRD 文档 | brainstorming+grill-me 后合成结构化 PRD（双段式 + MySQL DDL + AC），**不推 issue tracker**，mattpocock/to-prd 的本地化替代 | ✅ |
 | [elk](./ops/elk/) | ops | 监控排查 | 自然语言查 ES 日志、traceId 关联追踪、AI 根因诊断 | ✅ |
-| [setup-transfer-clash](./ops/setup-transfer-clash/) | ops | 网络代理 | 一键部署 VPS 代理节点(3x-ui + BBR + 订阅转换) | ✅ |
+| [setup-transfer-clash](./ops/setup-transfer-clash/) | ops | 网络代理 | 一键部署 VPS 四节点全栈(3x-ui VLESS-Reality + BBR + Hysteria 2 + 日本家宽自动池/钉死 + 统一 HTTPS 订阅) | ✅ |
+| [ssh-encrypted-access](./ops/ssh-encrypted-access/) | ops | 安全加固 | Linux 服务器 SSH 一机一密 + 加密隧道关闭公网 22 端口（国内云 WireGuard 分流 / 海外 VPS Cloudflare Tunnel 双路线） | ✅ |
 | [tech-stack-setup ↗](https://github.com/JiahaoLin2018/tech-stack-setup) | ops | CI/CD·部署 | FinTech 级多环境隔离微服务基础设施部署方案:Spring Cloud 2025 + Docker Compose + K3s,20+ 个 `setup-*` 服务经 SSH 远程部署。**外部独立 repo,引用收录** | ✅ |
 
 > 📌 后续按 `general / product / frontend / backend / ops` 五大类逐步补充。
@@ -61,9 +62,10 @@ agent-skills/
 ├── product/            # 产品经理工作流 (PRD / 流程图 / 演示)
 ├── frontend/           # 前端开发与设计 (UI / React / 视频)
 ├── backend/            # 服务端 (暂未收录)
-└── ops/                # 运维 (监控 / 网络代理 / CI/CD)
+└── ops/                # 运维 (监控 / 网络代理 / 安全加固 / CI/CD)
     ├── elk/
-    └── setup-transfer-clash/
+    ├── setup-transfer-clash/
+    └── ssh-encrypted-access/
 ```
 
 每个 skill 子目录的标准结构:
