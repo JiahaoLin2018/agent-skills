@@ -1,5 +1,16 @@
 # setup-transfer-clash — 更新日志
 
+## 2026-12-17: 订阅服务自动联动日本家宽网关双节点（自动池 + 钉死入口）
+
+**新功能**
+
+- `scripts/sub_server.py`:
+  - 新增 `get_jp_home_proxy_config()` 与 `format_jp_home_yaml()`，沿用与 Hysteria 2 一致的自动探测机制：检测本机 `/opt/vpngate-gw/edge/secrets.json` 存在且字段完整时，自动为所有既有订阅注入 **`🇯🇵 日本家宽-自动池`** 与 **`📌 日本家宽-钉死(注册专用)`** 两个 VLESS+WS+TLS 1.3 节点（后端网关仅监听 `127.0.0.1`，零裸 Shadowsocks 暴露）
+  - 保持 `Hysteria2` → `VLESS-Reality` 优先排序与 AI/Google 硬绑定 `VLESS-Reality` 规则不变；未部署日本家宽网关的服务器自动跳过，100% 向后兼容
+- `SKILL.md`: 补充日本家宽网关联动能力说明与 `vpngate-gw` / `vpngate-edge` / `vpngate-watchdog.timer` 常用运维命令
+
+---
+
 ## 2026-12-11 (v2): 双节点加速 (Hysteria 2 + Reality)、3x-ui 自动初始化与 HTTPS TLS 1.3 订阅
 
 **重大新功能**

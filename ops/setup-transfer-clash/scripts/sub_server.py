@@ -520,6 +520,31 @@ def get_hy2_proxy_config():
     }
 
 
+JP_HOME_SECRETS_PATH = '/opt/vpngate-gw/edge/secrets.json'
+
+
+def get_jp_home_proxy_config():
+    """若本机已部署日本家宽网关（vpngate-edge），返回其入口配置，否则返回 None"""
+    if not os.path.exists(JP_HOME_SECRETS_PATH):
+        return None
+    try:
+        with open(JP_HOME_SECRETS_PATH, 'r', encoding='utf-8') as f:
+            sec = json.load(f)
+        required = ('domain', 'edge_port', 'ws_path', 'uuid_auto', 'uuid_pin_jp')
+        if not all(sec.get(k) for k in required):
+            return None
+        return {
+            'domain': str(sec['domain']),
+            'port': int(sec['edge_port']),
+            'ws_path': str(sec['ws_path']),
+            'uuid_auto': str(sec['uuid_auto']),
+            'uuid_pin_jp': str(sec['uuid_pin_jp']),
+        }
+    except Exception as e:
+        log.warning(f"读取日本家宽网关配置失败，已跳过注入: {e}")
+        return None
+
+
 # ────────────────────────────────────────────────
 # YAML 生成层
 # ────────────────────────────────────────────────
@@ -567,8 +592,48 @@ def format_hy2_yaml(hy2):
     return '\n'.join(lines)
 
 
-def build_clash_yaml(vless_proxy, hy2_proxy=None):
-    """生成 Clash Meta YAML 配置（自动兼容单节点与双节点模式）"""
+def format_jp_home_yaml(jp):
+    """将日本家宽网关双入口（自动池 + 钉死）格式化为 VLESS+WS+TLS YAML"""
+    domain = yaml_escape(jp['domain'])
+    port = jp['port']
+    ws_path = yaml_escape(jp['ws_path'])
+    uuid_auto = yaml_escape(jp['uuid_auto'])
+    uuid_pin_jp = yaml_escape(jp['uuid_pin_jp'])
+    return '\n'.join([
+        '  - name: "🇯🇵 日本家宽-自动池"',
+        '    type: vless',
+        f'    server: "{domain}"',
+        f'    port: {port}',
+        f'    uuid: "{uuid_auto}"',
+        '    tls: true',
+        f'    servername: "{domain}"',
+        '    client-fingerprint: chrome',
+        '    udp: false',
+        '    network: ws',
+        '    ws-opts:',
+        f'      path: "{ws_path}"',
+        '      headers:',
+        f'        Host: "{domain}"',
+        '',
+        '  - name: "📌 日本家宽-钉死(注册专用)"',
+        '    type: vless',
+        f'    server: "{domain}"',
+        f'    port: {port}',
+        f'    uuid: "{uuid_pin_jp}"',
+        '    tls: true',
+        f'    servername: "{domain}"',
+        '    client-fingerprint: chrome',
+        '    udp: false',
+        '    network: ws',
+        '    ws-opts:',
+        f'      path: "{ws_path}"',
+        '      headers:',
+        f'        Host: "{domain}"',
+    ])
+
+
+def build_clash_yaml(vless_proxy, hy2_proxy=None, jp_home=None):
+    """生成 Clash Meta YAML 配置（自动兼容单节点、HY2 双节点与日本家宽节点）"""
     proxy_blocks = []
     group_items = []
 
@@ -578,6 +643,12 @@ def build_clash_yaml(vless_proxy, hy2_proxy=None):
 
     proxy_blocks.append(format_vless_yaml(vless_proxy))
     group_items.append('      - VLESS-Reality   # TCP 443 稳如老狗，AI/办公主力')
+
+    if jp_home:
+        proxy_blocks.append(format_jp_home_yaml(jp_home))
+        group_items.append('      - "🇯🇵 日本家宽-自动池"         # 日本住宅宽带自动换班（日常侦察/比价）')
+        group_items.append('      - "📌 日本家宽-钉死(注册专用)"  # 日本住宅单点钉死 fail-closed（注册/登录）')
+
     group_items.append('      - DIRECT          # 临时全直连（大文件下载不走 VPS 流量时可切此项）')
 
     proxies_yaml = '\n\n'.join(proxy_blocks)
@@ -629,10 +700,17 @@ def generate_subscription(sub_id):
         return None, 'no_nodes', None, None
 
     hy2_proxy = get_hy2_proxy_config()
+    jp_home = get_jp_home_proxy_config()
     user_email = data['email']
-    mode_tag = '双节点(HY2+Reality)' if hy2_proxy else '单节点(Reality)'
+    parts = []
+    if hy2_proxy:
+        parts.append('HY2')
+    parts.append('Reality')
+    if jp_home:
+        parts.append('JP家宽x2')
+    mode_tag = '+'.join(parts)
     log.info(f"生成订阅 [{mode_tag}]: 邮箱={user_email} UUID={data['uuid'][:8]}...")
-    return build_clash_yaml(vless_proxy, hy2_proxy), None, user_email, data.get('traffic')
+    return build_clash_yaml(vless_proxy, hy2_proxy, jp_home), None, user_email, data.get('traffic')
 
 
 # ────────────────────────────────────────────────

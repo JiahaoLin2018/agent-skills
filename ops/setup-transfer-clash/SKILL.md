@@ -33,6 +33,7 @@ disable-model-invocation: true
   - Mihomo 客户端配置内置大 QUIC 接收窗口（`8MB/16MB/20MB/32MB`），解除高延迟单流限速
 - **HTTP + HTTPS (TLS 1.3) 双监听订阅**：保留原有随机 HTTP 端口 0 影响兼容旧客户端，同时使用真证书在 **5 位随机端口 (10000-65535)** 提供原生 TLS 1.3 加密订阅（防 `2096` 等高频端口扫描），自动将 3x-ui 面板 `subURI` 指向该地址以便直接扫码，零 Nginx 内存开销。
 - **极简 Mihomo 规则模板**：真实 IP 零维护、AI/Google 硬绑定 `VLESS-Reality`（防风控）、`GEOSITE,private/cn,DIRECT` + `GEOIP,CN,DIRECT,no-resolve` 国内直连、P2P 进程直连、拒 UDP 443 (QUIC) 防跨国断流。
+- **日本家宽网关双节点自动联动（可选）**：当本机部署了基于 `vpngate-auto-sub` 的日本家宽裸机网关且存在 `/opt/vpngate-gw/edge/secrets.json`（VLESS+WS+TLS 1.3 加密入口，后端仅监听 `127.0.0.1` 零裸 SS 暴露）时，`sub_server.py` 自动像 Hysteria 2 一样为所有订阅动态注入 **`🇯🇵 日本家宽-自动池`**（30 分钟真 OpenVPN 实测换班 + watchdog 防卡死）与 **`📌 日本家宽-钉死(注册专用)`**（fail-closed 单点锁定，注册/登录防中途跳 IP）；未部署网关的机器自动跳过，保持零侵入兼容。
 
 ## 配置文件 (`/opt/sub-server/config.conf`)
 
@@ -53,6 +54,7 @@ disable-model-invocation: true
 
 ```bash
 systemctl status x-ui hysteria-server sub-server net-tune-vpn
+systemctl status vpngate-gw vpngate-edge vpngate-watchdog.timer  # 若启用日本家宽网关
 journalctl -u sub-server -f
 journalctl -u hysteria-server -f
 ```
