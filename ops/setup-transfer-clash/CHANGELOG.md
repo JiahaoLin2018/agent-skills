@@ -1,13 +1,18 @@
 # setup-transfer-clash — 更新日志
 
-## 2026-12-17: 订阅服务自动联动日本家宽网关双节点（自动池 + 钉死入口）
+## 2026-12-17 (v3): 升级为标准四节点全栈部署（内置日本家宽网关自动池 + 钉死入口）
 
-**新功能**
+**重大升级（日本家宽双节点成为默认标配，不再作为外部可选组件）**
 
+- `scripts/full_deploy.py`:
+  - 新增 `deploy_jp_home_gateway()` 作为全流程 `[4/6]` 必装步骤：自动安装 `openvpn` + SHA-256 校验版 `mihomo v1.19.35`（支持 `x86_64` / `aarch64`）+ `vpngate-auto-sub` 脚本（强制修补仅绑定 `127.0.0.1`，公网零裸 SS 暴露）
+  - 自动部署前端加密入口 `vpngate-edge`（TCP `2083` VLESS+WS+TLS 1.3，复用已有真证书或 HY2 自签证书，按 UUID 分流到自动池与钉死入口），配置 `MemoryMax`/`CPUQuota` 硬限额、30 分钟 `harvest` cron（JP + `--risk-scoring`）、1 分钟 `vpngate-watchdog.timer` 与每日只读证书指纹重载（不改动 `acme.sh`）
+  - 新增 `--only-jp`（单独补装/更新日本家宽网关）、`--jp-edge-port`（自定义加密入口端口）与 `--skip-jp`（紧急排障）；自动备份新增 `jp-edge-secrets.json` 与 `harvest_state.json`
 - `scripts/sub_server.py`:
-  - 新增 `get_jp_home_proxy_config()` 与 `format_jp_home_yaml()`，沿用与 Hysteria 2 一致的自动探测机制：检测本机 `/opt/vpngate-gw/edge/secrets.json` 存在且字段完整时，自动为所有既有订阅注入 **`🇯🇵 日本家宽-自动池`** 与 **`📌 日本家宽-钉死(注册专用)`** 两个 VLESS+WS+TLS 1.3 节点（后端网关仅监听 `127.0.0.1`，零裸 Shadowsocks 暴露）
-  - 保持 `Hysteria2` → `VLESS-Reality` 优先排序与 AI/Google 硬绑定 `VLESS-Reality` 规则不变；未部署日本家宽网关的服务器自动跳过，100% 向后兼容
-- `SKILL.md`: 补充日本家宽网关联动能力说明与 `vpngate-gw` / `vpngate-edge` / `vpngate-watchdog.timer` 常用运维命令
+  - 新增 `get_jp_home_proxy_config()` 与 `format_jp_home_yaml()`（兼容真证书与自签证书 `skip_cert_verify`），所有订阅默认输出四节点：**`Hysteria2`** + **`VLESS-Reality`** + **`🇯🇵 日本家宽-自动池`** + **`📌 日本家宽-钉死(注册专用)`**；保持 AI/Google 硬绑定 `VLESS-Reality` 不变
+- `scripts/status_check.py`:
+  - 新增 `🇯🇵 日本家宽网关` 全栈巡检段：核对 `vpngate-gw` / `vpngate-edge` / `vpngate-watchdog.timer` 状态、后端 `127.0.0.1` 隔离、当前日本钉死 IP 与风险分、watchdog 探活计数与最新收割摘要
+- `SKILL.md` / `README.md` / `actions/deploy.md` / `actions/status.md`: 全面升级为四节点标准架构文档
 
 ---
 

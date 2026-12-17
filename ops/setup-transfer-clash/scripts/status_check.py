@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VPS 服务状态巡检脚本
-检查 3x-ui、BBR/qdisc、Hysteria 2、UDP 端口跳跃、ACME 证书、HTTP/HTTPS 订阅服务、已配置用户与近期日志
-
-用法:
-  python3 status_check.py
-  python3 status_check.py --host 1.2.3.4 --key ~/.ssh/id_ed25519
+VPS 四节点全栈服务状态巡检脚本
+检查 3x-ui (VLESS-Reality)、BBR/qdisc、Hysteria 2、UDP 端口跳跃、ACME 证书、
+日本家宽网关 (vpngate-gw + vpngate-edge + watchdog + 钉死IP/风险分 + 127.0.0.1 隔离)、
+HTTP/HTTPS 统一订阅服务、已启用客户端与近期日志
 """
 
 import argparse
@@ -144,7 +142,47 @@ def main():
         )
         print(f'  UDP 跳跃: {"✅ " + nat_hop.splitlines()[0].strip() if nat_hop else "⚪ 未启用"}')
 
-        print('\n📡 订阅服务')
+        print('\n🇯🇵 日本家宽网关 (自动池 + 钉死入口)')
+        jp_gw = (run(client, 'systemctl is-active vpngate-gw 2>/dev/null') or 'inactive').splitlines()[0]
+        jp_edge = (run(client, 'systemctl is-active vpngate-edge 2>/dev/null') or 'inactive').splitlines()[0]
+        jp_wd = (run(client, 'systemctl is-active vpngate-watchdog.timer 2>/dev/null') or 'inactive').splitlines()[0]
+        print(f'  网关核心: {"✅" if jp_gw == "active" else "❌"} vpngate-gw={jp_gw} / vpngate-edge={jp_edge} / watchdog={jp_wd}')
+        jp_info_py = (
+            "import json, os\n"
+            "sec_p = '/opt/vpngate-gw/edge/secrets.json'\n"
+            "st_p = '/opt/vpngate-gw/harvest_state.json'\n"
+            "wd_p = '/opt/vpngate-gw/.watchdog_state.json'\n"
+            "if os.path.exists(sec_p):\n"
+            "    s = json.load(open(sec_p))\n"
+            "    print('EDGE:', s.get('domain',''), s.get('edge_port',''))\n"
+            "if os.path.exists(st_p):\n"
+            "    st = json.load(open(st_p))\n"
+            "    pin = st.get('pinned_by_country', {}).get('JP', {})\n"
+            "    ip = pin.get('ip', '')\n"
+            "    rc = st.get('risk_cache', {}).get(ip, {})\n"
+            "    risk = rc.get('score') if isinstance(rc, dict) else rc\n"
+            "    print('PIN:', ip, f'risk={risk}%' if risk is not None else 'risk=N/A')\n"
+            "if os.path.exists(wd_p):\n"
+            "    w = json.load(open(wd_p))\n"
+            "    print('WD:', f'health_fails={w.get(\"health_fails\",0)} pinned_dead={w.get(\"pinned_dead\",0)}')\n"
+        )
+        jp_meta = run(client, f'python3 -c {shlex.quote(jp_info_py)} 2>/dev/null')
+        for line in jp_meta.splitlines():
+            if line.startswith('EDGE:'):
+                print(f'  加密入口: VLESS+WS+TLS 1.3 ({line[5:].strip()})')
+            elif line.startswith('PIN:'):
+                print(f'  当前钉死: {line[4:].strip()}')
+            elif line.startswith('WD:'):
+                print(f'  探活状态: {line[3:].strip()}')
+        ss_bind = run(client, 'ss -tulnp 2>/dev/null | grep -E "18443|18444" || true')
+        if ss_bind:
+            safe_loopback = all('127.0.0.1:' in l for l in ss_bind.splitlines())
+            print(f'  后端隔离: {"✅ 仅 127.0.0.1（零裸 SS 暴露）" if safe_loopback else "⚠️ 检测到非回环监听"}')
+        last_harv = run(client, 'grep "harvest done\\[JP\\]" /opt/vpngate-gw/harvest.log 2>/dev/null | tail -n 1 || true')
+        if last_harv:
+            print(f'  最近收割: {last_harv}')
+
+        print('\n📡 统一四节点订阅服务')
         sub = (run(client, 'systemctl is-active sub-server 2>/dev/null') or 'inactive').splitlines()[0]
         print(f'  服务状态: {"✅" if sub == "active" else "❌"} {sub}')
         ping = run(client, f'curl -s --max-time 5 http://127.0.0.1:{sub_port}/ping')

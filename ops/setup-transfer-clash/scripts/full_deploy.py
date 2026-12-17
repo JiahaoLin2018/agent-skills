@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VPS 一键部署与调优脚本
+VPS 四节点一键部署与调优脚本（v3 标准全栈版）
 自动完成：
   1. 安装 3x-ui 并自动初始化标准 VLESS-Reality 入站 + 默认客户端（已有入站自动跳过）
   2. 跨国高延迟内核调优（BBR + fq/mq + 32MB 缓冲 + initcwnd 32 + 持久化 systemd）
   3. 部署 Hysteria 2（UDP 443 + 20000-50000 端口跳跃 + acme.sh Let's Encrypt 真证书或自签兜底）
-  4. 部署/更新 Clash 双节点订阅服务（原生 HTTP + HTTPS TLS 1.3 双监听，升级保留原端口）
+  4. 部署日本家宽裸机网关（vpngate-gw + VLESS+WS+TLS 1.3 加密入口 + 30m 实测收割 + 1m watchdog，后端仅绑定 127.0.0.1 零裸 SS 暴露）
+  5. 部署/更新 Clash 四节点统一订阅服务（原生 HTTP + HTTPS TLS 1.3 双监听，自动包含 HY2 + Reality + 日本家宽自动池 + 日本家宽钉死）
 
 常用法:
-  python3 full_deploy.py                                    # 交互式全流程部署
+  python3 full_deploy.py --hy2-domain hy.example.com        # 全新 VPS 标准四节点全流程部署（真证书）
+  python3 full_deploy.py --hy2-self-signed                  # 无域名时自签证书标准四节点部署
+  python3 full_deploy.py --only-jp                          # 为已有 VPS 补装/更新日本家宽网关 + 四节点订阅
   python3 full_deploy.py --only-sub                         # 仅更新订阅服务（保留原端口与配置）
-  python3 full_deploy.py --hy2-domain hy.example.com        # 部署/更新并启用 HY2 真证书 + HTTPS 订阅
-  python3 full_deploy.py --hy2-self-signed                  # 部署/更新并启用 HY2 自签证书模式
 """
 
 import argparse
@@ -75,24 +76,27 @@ vm.swappiness = 10
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description='VPS 一键部署：3x-ui 自动初始化 + 内核调优 + Hysteria2 + Clash 双节点订阅服务'
+        description='VPS 四节点一键部署：3x-ui (VLESS-Reality) + 内核调优 + Hysteria2 + 日本家宽网关(自动池+钉死) + Clash 四节点统一订阅'
     )
     parser.add_argument('--host', help='服务器 IP 或域名')
     parser.add_argument('--port', type=int, help='SSH 端口（默认 22）')
     parser.add_argument('--user', help='SSH 用户名（默认 root）')
     parser.add_argument('--key', help='SSH 私钥路径（可选）')
     parser.add_argument('--password-file', help='从文件读取 SSH 密码（避免命令行泄露密码）')
-    parser.add_argument('--only-sub', action='store_true', help='仅更新订阅服务（跳过 3x-ui、调优与 HY2）')
-    parser.add_argument('--only-hy2', action='store_true', help='仅部署/更新 HY2 + 调优 + 订阅服务（不动 3x-ui 入站）')
+    parser.add_argument('--only-sub', action='store_true', help='仅更新订阅服务（跳过 3x-ui、调优、HY2 与日本家宽网关）')
+    parser.add_argument('--only-hy2', action='store_true', help='仅部署/更新 HY2 + 调优 + 订阅服务（不动 3x-ui 入站与日本家宽网关）')
+    parser.add_argument('--only-jp', action='store_true', help='仅部署/更新日本家宽网关 + 统一四节点订阅服务（不动 3x-ui、调优与 HY2）')
     parser.add_argument('--new-port', action='store_true', help='强制重新生成随机 HTTP 与 HTTPS 订阅端口（默认复用已有端口）')
     parser.add_argument('--new-tls-port', action='store_true', help='仅强制重新生成新的 5 位随机 HTTPS 订阅端口（保留原 HTTP 端口）')
-    parser.add_argument('--hy2-domain', help='Hysteria2 绑定的海外二级域名（启用 Let\'s Encrypt 真证书与 HTTPS 订阅）')
+    parser.add_argument('--hy2-domain', help='Hysteria2 绑定的海外二级域名（启用 Let\'s Encrypt 真证书、HTTPS 订阅与日本家宽加密入口）')
     parser.add_argument('--hy2-email', help='ACME 证书申请邮箱（默认 ops@<主域名>）')
-    parser.add_argument('--hy2-self-signed', action='store_true', help='无域名时使用自签证书部署 Hysteria2')
+    parser.add_argument('--hy2-self-signed', action='store_true', help='无域名时使用自签证书部署 Hysteria2 与日本家宽加密入口')
     parser.add_argument('--hy2-ports', default='20000-50000', help='HY2 UDP 端口跳跃范围（默认 20000-50000，设空字符串关闭）')
+    parser.add_argument('--jp-edge-port', type=int, default=2083, help='日本家宽 VLESS+WS+TLS 加密入口端口（默认 2083）')
     parser.add_argument('--tls-port', type=int, default=0, help='指定 HTTPS TLS 1.3 订阅端口（默认 0=自动复用已有或随机生成 5 位端口；设 -1 关闭）')
     parser.add_argument('--keep-xui-sub', action='store_true', help='保留 3x-ui 原生订阅设置（默认自动收拢至 127.0.0.1:2097 并将 subURI 指向本服务）')
-    parser.add_argument('--skip-hy2', action='store_true', help='跳过 Hysteria2 部署（仅部署 VLESS-Reality 单节点）')
+    parser.add_argument('--skip-hy2', action='store_true', help='跳过 Hysteria2 部署（紧急排障用）')
+    parser.add_argument('--skip-jp', action='store_true', help='跳过日本家宽网关部署（默认必装，仅紧急排障用）')
     parser.add_argument('--sni', default='www.apple.com', help='新 VPS 自动初始化 VLESS-Reality 的默认 SNI（默认 www.apple.com）')
     return parser.parse_args()
 
@@ -229,7 +233,7 @@ def detect_db_path(client):
 
 
 def backup_vps_state(client, db_path):
-    """在任何修改前备份 x-ui.db、sub-server 与 sysctl 配置"""
+    """在任何修改前备份 x-ui.db、sub-server、日本家宽网关状态与 sysctl 配置"""
     ts = time.strftime('%Y%m%d-%H%M%S')
     bdir = f'{BACKUP_ROOT}/{ts}'
     run(
@@ -237,6 +241,8 @@ def backup_vps_state(client, db_path):
         f'mkdir -p {shlex.quote(bdir)} && '
         f'(test -f {shlex.quote(db_path)} && cp -a {shlex.quote(db_path)} {shlex.quote(bdir)}/x-ui.db || true) && '
         f'(test -d {REMOTE_DIR} && cp -a {REMOTE_DIR} {shlex.quote(bdir)}/sub-server || true) && '
+        f'(test -f /opt/vpngate-gw/edge/secrets.json && cp -a /opt/vpngate-gw/edge/secrets.json {shlex.quote(bdir)}/jp-edge-secrets.json || true) && '
+        f'(test -f /opt/vpngate-gw/harvest_state.json && cp -a /opt/vpngate-gw/harvest_state.json {shlex.quote(bdir)}/ || true) && '
         f'(test -f /etc/sysctl.d/99-xui-tune.conf && cp -a /etc/sysctl.d/99-xui-tune.conf {shlex.quote(bdir)}/ || true)',
         silent=True,
     )
@@ -802,7 +808,433 @@ WantedBy=multi-user.target
 
 
 # ────────────────────────────────────────────────
-# 步骤 4：订阅服务部署（HTTP + HTTPS TLS 1.3 双监听）
+# 步骤 4：日本家宽裸机网关部署（vpngate-gw + VLESS+WS+TLS 加密入口 + 自动保鲜）
+# ────────────────────────────────────────────────
+
+MIHOMO_VERSION = 'v1.19.35'
+MIHOMO_RELEASES = {
+    'x86_64': (
+        f'https://github.com/MetaCubeX/mihomo/releases/download/{MIHOMO_VERSION}/mihomo-linux-amd64-compatible-{MIHOMO_VERSION}.gz',
+        '798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f',
+    ),
+    'aarch64': (
+        f'https://github.com/MetaCubeX/mihomo/releases/download/{MIHOMO_VERSION}/mihomo-linux-arm64-{MIHOMO_VERSION}.gz',
+        'c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94',
+    ),
+}
+
+JP_WATCHDOG_PY = '''#!/usr/bin/env python3
+"""Lightweight 1-minute watchdog for vpngate-gw.
+Prevents url-test/fallback from sticking to a dead node between 30m harvests.
+"""
+import json
+import os
+import subprocess
+import time
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+DIR = '/opt/vpngate-gw'
+API = 'http://127.0.0.1:9090'
+STATE_FILE = os.path.join(DIR, '.watchdog_state.json')
+SECRET_FILE = os.path.join(DIR, 'controller-secret.txt')
+HARVEST_CMD = [
+    '/usr/bin/flock', '-n', '/run/vpngate-harvest.lock',
+    '/usr/bin/python3', '/opt/vpngate-gw/harvest.py',
+    '--dir', '/opt/vpngate-gw',
+    '--mihomo', '/opt/vpngate-gw/mihomo',
+    '--service', 'vpngate-gw',
+    '--public-host', '127.0.0.1',
+    '--country', 'JP',
+    '--ss-port', '18443',
+    '--pin-port', '18444',
+    '--risk-scoring',
+    '--concurrency', '2',
+    '--pool-verify-budget', '240',
+]
+
+
+def load_state():
+    try:
+        return json.load(open(STATE_FILE, 'r', encoding='utf-8'))
+    except Exception:
+        return {'health_fails': 0, 'pinned_dead': 0, 'last_early': 0}
+
+
+def save_state(st):
+    with open(STATE_FILE, 'w', encoding='utf-8') as f:
+        json.dump(st, f)
+
+
+def probe():
+    try:
+        r = subprocess.run(
+            ['curl', '-s', '-o', '/dev/null', '--max-time', '8',
+             '-x', 'http://127.0.0.1:7890', '-w', '%{http_code}',
+             'https://www.google.com/generate_204'],
+            capture_output=True, text=True, timeout=12
+        )
+        return r.stdout.strip() == '204'
+    except Exception:
+        return False
+
+
+def api_headers():
+    try:
+        return {'Authorization': 'Bearer ' + open(SECRET_FILE, 'r', encoding='utf-8').read().strip()}
+    except Exception:
+        return {}
+
+
+def check_and_unstick(force_retest):
+    hdrs = api_headers()
+    try:
+        with urlopen(Request(API + '/proxies', headers=hdrs), timeout=5) as resp:
+            proxies = json.load(resp).get('proxies', {})
+    except Exception:
+        return False, False
+
+    switched = False
+    if force_retest:
+        for name in proxies:
+            if name.startswith('优选') or name.startswith('自动切换'):
+                try:
+                    url = (API + '/group/' + quote(name, safe='') +
+                           '/delay?url=https%3A%2F%2F1.1.1.1%2Fcdn-cgi%2Ftrace&timeout=5000')
+                    with urlopen(Request(url, headers=hdrs), timeout=8) as r:
+                        if 200 <= r.status < 300:
+                            switched = True
+                except Exception:
+                    pass
+
+    pinned_dead = any(
+        isinstance(g, dict)
+        and gname.startswith('钉死')
+        and bool(g.get('now'))
+        and isinstance(proxies.get(g.get('now')), dict)
+        and proxies[g.get('now')].get('alive') is False
+        for gname, g in proxies.items()
+    )
+    return switched, pinned_dead
+
+
+def main():
+    st = load_state()
+    ok = probe()
+    if ok:
+        _, pinned_dead = check_and_unstick(False)
+    else:
+        switched, pinned_dead = check_and_unstick(True)
+        if switched and probe():
+            ok = True
+
+    st['health_fails'] = 0 if ok else st.get('health_fails', 0) + 1
+    st['pinned_dead'] = st.get('pinned_dead', 0) + 1 if pinned_dead else 0
+
+    now = int(time.time())
+    if (st['health_fails'] >= 2 or st['pinned_dead'] >= 2) and (now - st.get('last_early', 0) >= 600):
+        st['last_early'] = now
+        st['health_fails'] = 0
+        st['pinned_dead'] = 0
+        save_state(st)
+        with open(os.path.join(DIR, 'harvest.err'), 'a', encoding='utf-8') as errf:
+            subprocess.Popen(HARVEST_CMD, stdout=subprocess.DEVNULL, stderr=errf)
+        return
+
+    save_state(st)
+
+
+if __name__ == '__main__':
+    main()
+'''
+
+
+def deploy_jp_home_gateway(client, sftp, hy2_info=None, edge_port=2083):
+    """部署日本家宽裸机网关（vpngate-gw 仅监听 127.0.0.1 + vpngate-edge VLESS+WS+TLS 1.3 加密入口 + 自动保鲜）"""
+    print('\n' + '=' * 55)
+    print('  [4/6] 部署日本家宽网关（自动池 + 钉死入口 + 自动保鲜）')
+    print('=' * 55)
+
+    arch = run(client, 'uname -m', silent=True).strip()
+    if arch not in MIHOMO_RELEASES:
+        print(f'  ❌ 不支持的 CPU 架构: {arch}（仅支持 x86_64 / aarch64）')
+        return False
+
+    tun_ok = run(client, 'test -c /dev/net/tun && echo OK', silent=True)
+    if tun_ok != 'OK':
+        print('  ❌ 缺少 /dev/net/tun 设备，无法进行真 OpenVPN 隧道测活')
+        return False
+
+    print('  1) 安装依赖 (openvpn / curl / flock) 并校验 Mihomo 二进制...')
+    run(
+        client,
+        'export DEBIAN_FRONTEND=noninteractive && '
+        '(command -v apt-get >/dev/null 2>&1 && apt-get update -qq && apt-get install -y -qq openvpn curl util-linux || '
+        'yum install -y -q openvpn curl util-linux)',
+        timeout=180,
+        silent=True,
+    )
+    run(client, 'mkdir -p /opt/vpngate-gw/edge && chmod 700 /opt/vpngate-gw', silent=True)
+
+    cur_ver = run(client, '/opt/vpngate-gw/mihomo -v 2>/dev/null || true', silent=True)
+    if MIHOMO_VERSION not in cur_ver:
+        url, expected_sha = MIHOMO_RELEASES[arch]
+        dl_res = run(
+            client,
+            f'curl -fsSL {shlex.quote(url)} -o /tmp/mihomo.gz && '
+            f'echo "{expected_sha}  /tmp/mihomo.gz" | sha256sum -c - && '
+            f'gunzip -f /tmp/mihomo.gz && mv /tmp/mihomo /opt/vpngate-gw/mihomo && '
+            f'chmod 755 /opt/vpngate-gw/mihomo && /opt/vpngate-gw/mihomo -v',
+            timeout=120,
+            silent=True,
+        )
+        if MIHOMO_VERSION not in dl_res:
+            print(f'  ❌ Mihomo 下载或 SHA-256 校验失败: {dl_res}')
+            return False
+    print(f'  ✅ Mihomo {MIHOMO_VERSION} ({arch}) SHA-256 校验就绪')
+
+    print('  2) 拉取 vpngate-auto-sub 收割脚本并强制绑定 127.0.0.1（零公网裸 SS 暴露）...')
+    patch_cmd = r'''
+set -euo pipefail
+curl -fsSL "https://raw.githubusercontent.com/erick-hj010/vpngate-auto-sub/main/scripts/build_clash.py" -o /opt/vpngate-gw/build_clash.py
+curl -fsSL "https://raw.githubusercontent.com/erick-hj010/vpngate-auto-sub/main/scripts/harvest.py" -o /opt/vpngate-gw/harvest.py
+chmod 700 /opt/vpngate-gw/build_clash.py /opt/vpngate-gw/harvest.py
+python3 - <<'PY'
+p = '/opt/vpngate-gw/harvest.py'
+s = open(p, 'r', encoding='utf-8').read()
+pairs = [
+    ('"    type: shadowsocks",\n                 "    port: %d" % SS_PORT,',
+     '"    type: shadowsocks",\n                 "    listen: 127.0.0.1",\n                 "    port: %d" % SS_PORT,'),
+    ('"    type: shadowsocks",\n                      "    port: %d" % PIN_PORTS[country],',
+     '"    type: shadowsocks",\n                      "    listen: 127.0.0.1",\n                      "    port: %d" % PIN_PORTS[country],'),
+    ('"    type: shadowsocks",\n                      "    port: %d" % UR_PORT,',
+     '"    type: shadowsocks",\n                      "    listen: 127.0.0.1",\n                      "    port: %d" % UR_PORT,'),
+]
+for old, new in pairs:
+    assert old in s, f"missing patch marker: {old}"
+    s = s.replace(old, new, 1)
+open(p, 'w', encoding='utf-8').write(s)
+print("PATCH_OK")
+PY
+'''
+    if 'PATCH_OK' not in run(client, patch_cmd, timeout=60, silent=True):
+        print('  ❌ 拉取或修补 harvest.py 失败')
+        return False
+
+    gw_unit = """\
+[Unit]
+Description=VPNGate JP Residential Gateway (Mihomo)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/vpngate-gw
+ExecStart=/opt/vpngate-gw/mihomo -d /opt/vpngate-gw -f /opt/vpngate-gw/config.yaml
+Restart=always
+RestartSec=3
+MemoryMax=280M
+CPUQuota=60%
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+"""
+    upload_text(client, '/etc/systemd/system/vpngate-gw.service', gw_unit, mode='644')
+    run(client, 'systemctl daemon-reload && systemctl enable vpngate-gw', silent=True)
+
+    print('  3) 执行首轮日本家宽真 OpenVPN 实测收割 + 风险评分选钉（约 2-4 分钟，请稍候）...')
+    harv_out = run(
+        client,
+        'cd /opt/vpngate-gw && python3 /opt/vpngate-gw/harvest.py '
+        '--dir /opt/vpngate-gw --mihomo /opt/vpngate-gw/mihomo --service vpngate-gw '
+        '--public-host 127.0.0.1 --country JP --ss-port 18443 --pin-port 18444 '
+        '--risk-scoring --concurrency 2 --pool-verify-budget 240',
+        timeout=420,
+        silent=True,
+    )
+    gw_active = run(client, 'systemctl is-active vpngate-gw 2>/dev/null', silent=True)
+    if gw_active != 'active':
+        print('  ❌ vpngate-gw 首轮收割或启动失败')
+        print(harv_out[-1000:])
+        return False
+    for line in harv_out.splitlines():
+        if 'harvest done[JP]' in line or 'PINNED SWITCH' in line:
+            print(f'  {line}')
+
+    # 确定 TLS 证书与接入域名/IP（优先复用已有真证书，无域名时复用 HY2 自签证书）
+    existing_cfg = parse_kv_config(run(client, f'cat {REMOTE_DIR}/config.conf 2>/dev/null', silent=True))
+    cert_file = (hy2_info.get('tls_cert') if hy2_info else '') or existing_cfg.get('TLS_CERT', '')
+    key_file = (hy2_info.get('tls_key') if hy2_info else '') or existing_cfg.get('TLS_KEY', '')
+    domain = (hy2_info.get('domain') if hy2_info else '') or existing_cfg.get('HY2_DOMAIN', '')
+    skip_verify = False
+
+    if not (cert_file and key_file and run(client, f'test -f {shlex.quote(cert_file)} && echo OK', silent=True) == 'OK'):
+        if run(client, 'test -f /etc/hysteria/server.crt && test -f /etc/hysteria/server.key && echo OK', silent=True) == 'OK':
+            cert_file, key_file = '/etc/hysteria/server.crt', '/etc/hysteria/server.key'
+            skip_verify = True
+        else:
+            cert_file, key_file = issue_self_signed_cert(client)
+            skip_verify = True
+
+    if not domain:
+        domain = (
+            existing_cfg.get('SERVER_IP')
+            or run(client, 'curl -4 -s --max-time 10 ifconfig.me 2>/dev/null || curl -4 -s --max-time 10 ip.sb 2>/dev/null', silent=True).strip()
+        )
+        skip_verify = True
+
+    cert_dir = os.path.dirname(cert_file)
+
+    print(f'  4) 部署前端加密入口 vpngate-edge (VLESS+WS+TLS 1.3 :{edge_port}, 证书: {cert_file})...')
+    gen_edge_py = (
+        "import json, os, secrets, sys, uuid\n"
+        "domain, edge_port, cert_file, key_file, skip_v = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5] == '1'\n"
+        "sec_path = '/opt/vpngate-gw/edge/secrets.json'\n"
+        "if os.path.exists(sec_path):\n"
+        "    sec = json.load(open(sec_path, 'r', encoding='utf-8'))\n"
+        "else:\n"
+        "    sec = {'uuid_auto': str(uuid.uuid4()), 'uuid_pin_jp': str(uuid.uuid4()), 'ws_path': '/jp-' + secrets.token_hex(6)}\n"
+        "sec['domain'] = domain\n"
+        "sec['edge_port'] = edge_port\n"
+        "sec['skip_cert_verify'] = skip_v\n"
+        "fd = os.open(sec_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        "with os.fdopen(fd, 'w', encoding='utf-8') as f:\n"
+        "    json.dump(sec, f, indent=2)\n"
+        "ss_auto = open('/opt/vpngate-gw/sspass.txt', 'r', encoding='utf-8').read().strip()\n"
+        "ss_pin = open('/opt/vpngate-gw/sspass-pinned.txt', 'r', encoding='utf-8').read().strip()\n"
+        "cfg = (\n"
+        "    'mode: rule\\nlog-level: warning\\nipv6: false\\n\\n'\n"
+        "    'listeners:\\n'\n"
+        "    '  - name: vless-ws-tls\\n    type: vless\\n    listen: 0.0.0.0\\n'\n"
+        "    f'    port: {edge_port}\\n'\n"
+        "    f'    ws-path: \"{sec[\"ws_path\"]}\"\\n'\n"
+        "    f'    certificate: \"{cert_file}\"\\n'\n"
+        "    f'    private-key: \"{key_file}\"\\n'\n"
+        "    '    users:\\n'\n"
+        "    f'      - username: auto\\n        uuid: \"{sec[\"uuid_auto\"]}\"\\n'\n"
+        "    f'      - username: pin-jp\\n        uuid: \"{sec[\"uuid_pin_jp\"]}\"\\n\\n'\n"
+        "    'proxies:\\n'\n"
+        "    '  - name: gw-auto\\n    type: ss\\n    server: 127.0.0.1\\n    port: 18443\\n'\n"
+        "    f'    cipher: chacha20-ietf-poly1305\\n    password: \"{ss_auto}\"\\n    udp: false\\n'\n"
+        "    '  - name: gw-pin-jp\\n    type: ss\\n    server: 127.0.0.1\\n    port: 18444\\n'\n"
+        "    f'    cipher: chacha20-ietf-poly1305\\n    password: \"{ss_pin}\"\\n    udp: false\\n\\n'\n"
+        "    'rules:\\n  - IN-USER,auto,gw-auto\\n  - IN-USER,pin-jp,gw-pin-jp\\n  - MATCH,REJECT\\n'\n"
+        ")\n"
+        "fd2 = os.open('/opt/vpngate-gw/edge/config.yaml', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        "with os.fdopen(fd2, 'w', encoding='utf-8') as f:\n"
+        "    f.write(cfg)\n"
+        "print('EDGE_GEN_OK')\n"
+    )
+    res_edge = run(
+        client,
+        f'python3 -c {shlex.quote(gen_edge_py)} '
+        f'{shlex.quote(domain)} {edge_port} {shlex.quote(cert_file)} {shlex.quote(key_file)} {"1" if skip_verify else "0"} && '
+        f'SAFE_PATHS={shlex.quote(cert_dir)} /opt/vpngate-gw/mihomo -t -d /opt/vpngate-gw/edge -f /opt/vpngate-gw/edge/config.yaml',
+        timeout=30,
+        silent=True,
+    )
+    if 'EDGE_GEN_OK' not in res_edge or 'test is successful' not in res_edge:
+        print(f'  ❌ vpngate-edge 配置生成或校验失败: {res_edge}')
+        return False
+
+    edge_unit = f"""\
+[Unit]
+Description=VPNGate VLESS+WS+TLS Edge Entrance (Mihomo)
+After=network-online.target vpngate-gw.service
+Wants=network-online.target vpngate-gw.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/vpngate-gw/edge
+Environment=SAFE_PATHS={cert_dir}
+ExecStart=/opt/vpngate-gw/mihomo -d /opt/vpngate-gw/edge -f /opt/vpngate-gw/edge/config.yaml
+Restart=always
+RestartSec=3
+MemoryMax=80M
+CPUQuota=30%
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+"""
+    upload_text(client, '/etc/systemd/system/vpngate-edge.service', edge_unit, mode='644')
+
+    print('  5) 安装 30 分钟收割保鲜 cron、1 分钟 watchdog 与每日证书指纹重载...')
+    with sftp.open('/opt/vpngate-gw/watchdog.py', 'w') as f:
+        f.write(JP_WATCHDOG_PY)
+    run(client, 'chmod 700 /opt/vpngate-gw/watchdog.py', silent=True)
+
+    cert_watch_sh = f"""\
+#!/bin/sh
+set -eu
+CERT={shlex.quote(cert_file)}
+STAMP=/opt/vpngate-gw/.cert.sha256
+CUR=$(sha256sum "$CERT" | awk '{{print $1}}')
+OLD=$(cat "$STAMP" 2>/dev/null || true)
+if [ "$CUR" != "$OLD" ]; then
+  printf '%s\\n' "$CUR" > "$STAMP"
+  if [ -n "$OLD" ]; then
+    systemctl restart vpngate-edge
+  fi
+fi
+"""
+    upload_text(client, '/opt/vpngate-gw/cert_watch.sh', cert_watch_sh, mode='700')
+    run(client, '/opt/vpngate-gw/cert_watch.sh', silent=True)
+
+    cron_text = (
+        "SHELL=/bin/sh\n"
+        "PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin\n"
+        "*/30 * * * * root flock -n /run/vpngate-harvest.lock /usr/bin/python3 /opt/vpngate-gw/harvest.py "
+        "--dir /opt/vpngate-gw --mihomo /opt/vpngate-gw/mihomo --service vpngate-gw --public-host 127.0.0.1 "
+        "--country JP --ss-port 18443 --pin-port 18444 --risk-scoring --concurrency 2 --pool-verify-budget 240 "
+        "2>> /opt/vpngate-gw/harvest.err\n"
+        "15 4 * * * root /opt/vpngate-gw/cert_watch.sh 2>> /opt/vpngate-gw/cert-watch.err\n"
+    )
+    upload_text(client, '/etc/cron.d/vpngate-harvest', cron_text, mode='644')
+
+    wd_svc = """\
+[Unit]
+Description=VPNGate Gateway Watchdog Probe
+After=vpngate-gw.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/vpngate-gw/watchdog.py
+MemoryMax=48M
+CPUQuota=20%
+"""
+    wd_timer = """\
+[Unit]
+Description=Run VPNGate Gateway Watchdog every minute
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=60s
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+"""
+    upload_text(client, '/etc/systemd/system/vpngate-watchdog.service', wd_svc, mode='644')
+    upload_text(client, '/etc/systemd/system/vpngate-watchdog.timer', wd_timer, mode='644')
+
+    open_firewall_port(client, str(edge_port), 'tcp')
+    run(client, 'systemctl daemon-reload && systemctl enable --now vpngate-edge vpngate-watchdog.timer && systemctl restart vpngate-edge', silent=True)
+    time.sleep(2)
+
+    edge_active = run(client, 'systemctl is-active vpngate-edge 2>/dev/null', silent=True)
+    wd_active = run(client, 'systemctl is-active vpngate-watchdog.timer 2>/dev/null', silent=True)
+    if edge_active == 'active' and wd_active == 'active':
+        print(f'  ✅ 日本家宽网关全栈就绪: vpngate-gw (127.0.0.1) + vpngate-edge (:{edge_port} TLS) + watchdog')
+        return True
+    print(f'  ❌ vpngate-edge={edge_active}, watchdog={wd_active}')
+    run(client, 'journalctl -u vpngate-edge -n 15 --no-pager', desc='vpngate-edge 日志')
+    return False
+
+
+# ────────────────────────────────────────────────
+# 步骤 5：订阅服务部署（HTTP + HTTPS TLS 1.3 四节点统一订阅）
 # ────────────────────────────────────────────────
 
 def configure_xui_sub_uri(client, db_path, sub_uri):
@@ -929,9 +1361,9 @@ def deploy_sub_service(
     tls_port=0,
     keep_xui_sub=False,
 ):
-    """部署/更新订阅服务，返回 (server_ip, sub_port, active_tls_port, hy2_domain)"""
+    """部署/更新四节点统一订阅服务，返回 (server_ip, sub_port, active_tls_port, hy2_domain)"""
     print('\n' + '=' * 55)
-    print('  [4/5] 部署/更新 Clash 双节点订阅服务')
+    print('  [5/6] 部署/更新 Clash 四节点统一订阅服务')
     print('=' * 55)
 
     existing_raw = run(client, f'cat {REMOTE_DIR}/config.conf 2>/dev/null', silent=True)
@@ -1088,6 +1520,15 @@ def print_deploy_report(client, server_ip, sub_port, tls_port, hy2_domain, db_pa
 
     xui_status = (run(client, 'systemctl is-active x-ui 2>/dev/null', silent=True) or 'inactive').splitlines()[0]
     hy2_status = (run(client, 'systemctl is-active hysteria-server 2>/dev/null', silent=True) or 'inactive').splitlines()[0]
+    jp_gw_status = (run(client, 'systemctl is-active vpngate-gw 2>/dev/null', silent=True) or 'inactive').splitlines()[0]
+    jp_edge_status = (run(client, 'systemctl is-active vpngate-edge 2>/dev/null', silent=True) or 'inactive').splitlines()[0]
+    jp_wd_status = (run(client, 'systemctl is-active vpngate-watchdog.timer 2>/dev/null', silent=True) or 'inactive').splitlines()[0]
+    jp_pin_ip = run(
+        client,
+        'python3 -c "import json; d=json.load(open(\'/opt/vpngate-gw/harvest_state.json\')); '
+        'print(d.get(\'pinned_by_country\',{}).get(\'JP\',{}).get(\'ip\',\'\'))" 2>/dev/null || true',
+        silent=True,
+    )
     sub_status = (run(client, 'systemctl is-active sub-server 2>/dev/null', silent=True) or 'inactive').splitlines()[0]
     bbr_status = run(client, 'sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null', silent=True)
 
@@ -1095,7 +1536,7 @@ def print_deploy_report(client, server_ip, sub_port, tls_port, hy2_domain, db_pa
     users = get_users(client, db_path)
 
     print('\n' + '=' * 55)
-    print('  [5/5] ✅ 部署完成! — 部署报告')
+    print('  [6/6] ✅ 四节点全栈部署完成! — 部署报告')
     print('=' * 55)
 
     print('\n📋 服务器信息')
@@ -1107,6 +1548,7 @@ def print_deploy_report(client, server_ip, sub_port, tls_port, hy2_domain, db_pa
     print('\n🔧 服务状态')
     print(f'  3x-ui:       {"✅" if xui_status == "active" else "❌"} {xui_status} (面板端口: {panel_port})')
     print(f'  Hysteria 2:  {"✅" if hy2_status == "active" else "⚪"} {hy2_status}' + (f' ({hy2_domain}:443 UDP)' if hy2_domain else ''))
+    print(f'  日本家宽网关: {"✅" if (jp_gw_status == "active" and jp_edge_status == "active") else "⚪"} gw={jp_gw_status} / edge={jp_edge_status} / wd={jp_wd_status}' + (f' (钉死IP: {jp_pin_ip})' if jp_pin_ip else ''))
     print(f'  BBR:         {"✅" if "bbr" in bbr_status.lower() else "⚠️"} {bbr_status}')
     print(f'  订阅服务:     {"✅" if sub_status == "active" else "❌"} {sub_status} (HTTP:{sub_port}' + (f' / HTTPS:{tls_port})' if tls_port else ')'))
 
@@ -1133,17 +1575,17 @@ def main():
     args = parse_args()
 
     print('=' * 55)
-    print('  🚀 VPS 一键部署与加速工具')
-    print('  3x-ui + 内核调优 + Hysteria2 + Clash 双节点订阅')
+    print('  🚀 VPS 四节点一键部署与加速工具 (v3)')
+    print('  3x-ui + BBR + Hysteria2 + 日本家宽双节点 + 统一订阅')
     print('=' * 55)
 
     ssh_info = prompt_ssh_info(args)
 
-    # 交互模式下询问是否部署 Hysteria 2（未传 --only-sub / --skip-hy2 / --hy2-* 时）
+    # 交互模式下询问 Hysteria 2 证书域名（未传 --only-sub / --only-jp / --skip-hy2 / --hy2-* 时）
     hy2_domain = (args.hy2_domain or '').strip()
     hy2_self_signed = args.hy2_self_signed
-    if not (args.only_sub or args.skip_hy2 or hy2_domain or hy2_self_signed):
-        ans = input('\n  是否部署 Hysteria 2 双节点加速? [输入二级域名 / 输入 self 用自签 / 直接回车跳过]: ').strip()
+    if not (args.only_sub or args.only_jp or args.skip_hy2 or hy2_domain or hy2_self_signed):
+        ans = input('\n  请输入二级域名以启用真证书（输入 self 用自签证书 / 直接回车跳过 HY2）: ').strip()
         if ans.lower() == 'self':
             hy2_self_signed = True
         elif ans:
@@ -1164,22 +1606,30 @@ def main():
         db_path = detect_db_path(client)
         backup_vps_state(client, db_path)
 
-        if not args.only_sub and not args.only_hy2:
+        if not args.only_sub and not args.only_hy2 and not args.only_jp:
             if install_3xui(client):
                 db_path = detect_db_path(client)
                 ensure_default_vless_inbound(client, db_path, sni=args.sni)
 
-        if not args.only_sub:
+        if not args.only_sub and not args.only_jp:
             tune_kernel_and_network(client, hy2_ports=args.hy2_ports if (hy2_domain or hy2_self_signed) else '')
 
         hy2_info = None
-        if not args.only_sub and not args.skip_hy2 and (hy2_domain or hy2_self_signed):
+        if not args.only_sub and not args.only_jp and not args.skip_hy2 and (hy2_domain or hy2_self_signed):
             hy2_info = deploy_hysteria2(
                 client,
                 hy2_domain=hy2_domain,
                 hy2_email=args.hy2_email,
                 self_signed=hy2_self_signed,
                 hy2_ports=args.hy2_ports,
+            )
+
+        if not args.only_sub and not args.only_hy2 and not args.skip_jp:
+            deploy_jp_home_gateway(
+                client,
+                sftp,
+                hy2_info=hy2_info,
+                edge_port=args.jp_edge_port,
             )
 
         server_ip, sub_port, active_tls_port, final_domain = deploy_sub_service(

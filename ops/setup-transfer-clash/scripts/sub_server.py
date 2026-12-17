@@ -539,6 +539,7 @@ def get_jp_home_proxy_config():
             'ws_path': str(sec['ws_path']),
             'uuid_auto': str(sec['uuid_auto']),
             'uuid_pin_jp': str(sec['uuid_pin_jp']),
+            'skip_cert_verify': bool(sec.get('skip_cert_verify', False)),
         }
     except Exception as e:
         log.warning(f"读取日本家宽网关配置失败，已跳过注入: {e}")
@@ -599,6 +600,7 @@ def format_jp_home_yaml(jp):
     ws_path = yaml_escape(jp['ws_path'])
     uuid_auto = yaml_escape(jp['uuid_auto'])
     uuid_pin_jp = yaml_escape(jp['uuid_pin_jp'])
+    skip_verify = 'true' if jp.get('skip_cert_verify') else 'false'
     return '\n'.join([
         '  - name: "🇯🇵 日本家宽-自动池"',
         '    type: vless',
@@ -607,6 +609,7 @@ def format_jp_home_yaml(jp):
         f'    uuid: "{uuid_auto}"',
         '    tls: true',
         f'    servername: "{domain}"',
+        f'    skip-cert-verify: {skip_verify}',
         '    client-fingerprint: chrome',
         '    udp: false',
         '    network: ws',
@@ -622,6 +625,7 @@ def format_jp_home_yaml(jp):
         f'    uuid: "{uuid_pin_jp}"',
         '    tls: true',
         f'    servername: "{domain}"',
+        f'    skip-cert-verify: {skip_verify}',
         '    client-fingerprint: chrome',
         '    udp: false',
         '    network: ws',
