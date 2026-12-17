@@ -32,7 +32,7 @@ disable-model-invocation: true
   - 支持 **自有海外域名 + `acme.sh` Let's Encrypt ECDSA 真证书自动续签**，也支持无域名时**自签证书兜底**
   - Mihomo 客户端配置内置大 QUIC 接收窗口（`8MB/16MB/20MB/32MB`），解除高延迟单流限速
 - **HTTP + HTTPS (TLS 1.3) 双监听订阅**：保留原有随机 HTTP 端口 0 影响兼容旧客户端，同时使用真证书在 **5 位随机端口 (10000-65535)** 提供原生 TLS 1.3 加密订阅（防 `2096` 等高频端口扫描），自动将 3x-ui 面板 `subURI` 指向该地址以便直接扫码，零 Nginx 内存开销。
-- **极简 Mihomo 规则模板**：真实 IP 零维护、AI/Google 硬绑定 `VLESS-Reality`（防风控）、`GEOSITE,private/cn,DIRECT` + `GEOIP,CN,DIRECT,no-resolve` 国内直连、P2P 进程直连、拒 UDP 443 (QUIC) 防跨国断流。
+- **极简 Mihomo 规则模板**：真实 IP 零维护、AI/Google 与 Google Play CDN 规则置于 `GEOSITE,cn,DIRECT` 之前并统一跟随 **`🔰 节点选择`**（既防止误掉入国内直连，又支持切日本家宽时 Google/AI 同步切日区）、`GEOSITE,private/cn,DIRECT` + `GEOIP,CN,DIRECT,no-resolve` 国内直连、P2P 进程直连、拒 UDP 443 (QUIC) 防跨国断流。
 - **日本家宽双节点网关（默认标配，内置于 `full_deploy.py`）**：
   - 自动安装 `openvpn` + SHA-256 校验版 `mihomo v1.19.35`（兼容 `amd64` / `arm64`）与 `vpngate-auto-sub` 收割器，默认部署 `/opt/vpngate-gw/` 独立裸机网关（`MemoryMax=280M`、`CPUQuota=60%` 保护主力服务）；
   - 后端 `vpngate-gw` 强制仅监听 `127.0.0.1:18443/18444/9090`（零公网裸 Shadowsocks 暴露），前端 `vpngate-edge` 在 `TCP 2083` 提供 **VLESS+WS+TLS 1.3** 加密入口（复用已有真证书或自签证书），按 UUID 分流到 **`🇯🇵 日本家宽-自动池`**（每 30 分钟真 OpenVPN 实测换班 + 1 分钟 watchdog 防卡死）与 **`📌 日本家宽-钉死(注册专用)`**（`--risk-scoring` 优选低风控日本住宅 IP，fail-closed 防中途跳 IP）；

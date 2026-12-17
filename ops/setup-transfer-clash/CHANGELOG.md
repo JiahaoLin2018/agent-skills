@@ -9,7 +9,8 @@
   - 自动部署前端加密入口 `vpngate-edge`（TCP `2083` VLESS+WS+TLS 1.3，复用已有真证书或 HY2 自签证书，按 UUID 分流到自动池与钉死入口），配置 `MemoryMax`/`CPUQuota` 硬限额、30 分钟 `harvest` cron（JP + `--risk-scoring`）、1 分钟 `vpngate-watchdog.timer` 与每日只读证书指纹重载（不改动 `acme.sh`）
   - 新增 `--only-jp`（单独补装/更新日本家宽网关）、`--jp-edge-port`（自定义加密入口端口）与 `--skip-jp`（紧急排障）；自动备份新增 `jp-edge-secrets.json` 与 `harvest_state.json`
 - `scripts/sub_server.py`:
-  - 新增 `get_jp_home_proxy_config()` 与 `format_jp_home_yaml()`（兼容真证书与自签证书 `skip_cert_verify`），所有订阅默认输出四节点：**`Hysteria2`** + **`VLESS-Reality`** + **`🇯🇵 日本家宽-自动池`** + **`📌 日本家宽-钉死(注册专用)`**；保持 AI/Google 硬绑定 `VLESS-Reality` 不变
+  - 新增 `get_jp_home_proxy_config()` 与 `format_jp_home_yaml()`（兼容真证书与自签证书 `skip_cert_verify`），所有订阅默认输出四节点：**`Hysteria2`** + **`VLESS-Reality`** + **`🇯🇵 日本家宽-自动池`** + **`📌 日本家宽-钉死(注册专用)`**
+  - 将 16 条 AI 与 Google 域名规则保留在 `GEOSITE,cn,DIRECT` 之前防误掉入国内直连，并将出口目标由硬绑定 `VLESS-Reality` 改为跟随 **`🔰 节点选择`**，使切换日本家宽时 Google/AI 同步切至日区
 - `scripts/status_check.py`:
   - 新增 `🇯🇵 日本家宽网关` 全栈巡检段：核对 `vpngate-gw` / `vpngate-edge` / `vpngate-watchdog.timer` 状态、后端 `127.0.0.1` 隔离、当前日本钉死 IP 与风险分、watchdog 探活计数与最新收割摘要
 - `SKILL.md` / `README.md` / `actions/deploy.md` / `actions/status.md`: 全面升级为四节点标准架构文档

@@ -138,23 +138,23 @@ rules:
   # 2. 🏠 局域网直连 (防止内网设备互访走代理)
   - GEOIP,lan,DIRECT,no-resolve
 
-  # 3. 🤖 AI 与 Google 专项硬绑定 VLESS-Reality (TCP 最稳，防 UDP 抖动或手滑切 DIRECT 导致 IP 跳动)
-  - DOMAIN-SUFFIX,openai.com,VLESS-Reality
-  - DOMAIN-SUFFIX,chatgpt.com,VLESS-Reality
-  - DOMAIN-SUFFIX,oaistatic.com,VLESS-Reality
-  - DOMAIN-SUFFIX,oaiusercontent.com,VLESS-Reality
-  - DOMAIN-SUFFIX,anthropic.com,VLESS-Reality
-  - DOMAIN-SUFFIX,claude.ai,VLESS-Reality
-  - DOMAIN-SUFFIX,datadoghq.com,VLESS-Reality
-  - DOMAIN-SUFFIX,googleapis.com,VLESS-Reality
-  - DOMAIN-SUFFIX,google.com,VLESS-Reality
-  - DOMAIN-SUFFIX,gstatic.com,VLESS-Reality
-  - DOMAIN-SUFFIX,googleusercontent.com,VLESS-Reality
-  - DOMAIN-SUFFIX,gemini.google.com,VLESS-Reality
-  - DOMAIN-SUFFIX,aistudio.google.com,VLESS-Reality
-  - DOMAIN-SUFFIX,ai.google.dev,VLESS-Reality
-  - DOMAIN-SUFFIX,perplexity.ai,VLESS-Reality
-  - DOMAIN-SUFFIX,poe.com,VLESS-Reality
+  # 3. 🤖 AI 与 Google 专项前置走节点选择（放在 GEOSITE,cn,DIRECT 之前，防止误掉入国内直连；支持自由切德国主力或日本家宽）
+  - DOMAIN-SUFFIX,openai.com,🔰 节点选择
+  - DOMAIN-SUFFIX,chatgpt.com,🔰 节点选择
+  - DOMAIN-SUFFIX,oaistatic.com,🔰 节点选择
+  - DOMAIN-SUFFIX,oaiusercontent.com,🔰 节点选择
+  - DOMAIN-SUFFIX,anthropic.com,🔰 节点选择
+  - DOMAIN-SUFFIX,claude.ai,🔰 节点选择
+  - DOMAIN-SUFFIX,datadoghq.com,🔰 节点选择
+  - DOMAIN-SUFFIX,googleapis.com,🔰 节点选择
+  - DOMAIN-SUFFIX,google.com,🔰 节点选择
+  - DOMAIN-SUFFIX,gstatic.com,🔰 节点选择
+  - DOMAIN-SUFFIX,googleusercontent.com,🔰 节点选择
+  - DOMAIN-SUFFIX,gemini.google.com,🔰 节点选择
+  - DOMAIN-SUFFIX,aistudio.google.com,🔰 节点选择
+  - DOMAIN-SUFFIX,ai.google.dev,🔰 节点选择
+  - DOMAIN-SUFFIX,perplexity.ai,🔰 节点选择
+  - DOMAIN-SUFFIX,poe.com,🔰 节点选择
 
   # 3.5 📱 Google Play & 下载 CDN 走节点选择 (支持 Hysteria2 满速下载)
   # 防止 redirector.gvt1.com / googleapis.cn 命中 geosite:cn 走国内直连后分配中国 GGC 节点，
