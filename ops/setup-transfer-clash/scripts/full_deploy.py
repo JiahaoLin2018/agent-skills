@@ -550,7 +550,7 @@ WantedBy=multi-user.target
 
 
 def tune_kernel_and_network(client, hy2_ports='20000-50000'):
-    """零断线应用 BBR + fq + 32MB 缓冲 + initcwnd 32 + 持久化端口跳跃 + 1GB Swap 保护"""
+    """零断线应用 BBR + fq + 32MB 缓冲 + initcwnd 32 + 持久化端口跳跃 + 2GB Swap 保护"""
     print('\n' + '=' * 55)
     print('  [2/5] 内核与网络调优 (BBR + fq + 跨国高延迟优化)')
     print('=' * 55)
@@ -569,17 +569,28 @@ def tune_kernel_and_network(client, hy2_ports='20000-50000'):
     upload_text(client, '/etc/systemd/system/net-tune-vpn.service', make_net_tune_service(), mode='644')
     run(client, 'systemctl daemon-reload && systemctl enable --now net-tune-vpn.service && systemctl restart net-tune-vpn.service', silent=True)
 
-    # 低内存 VPS (<=1GB) 自动检查 Swap 保护
-    mem_check = run(client, "awk '/MemTotal/{m=$2} /SwapTotal/{s=$2} END{print int(m/1024), int(s/1024)}' /proc/meminfo", silent=True)
+    # 低内存 VPS (<=2GB) 自动检查并启用 2GB Swap 保护（防 OOM 强杀，需系统盘剩余 >=4GB）
+    mem_check = run(
+        client,
+        "awk '/MemTotal/{m=$2} /SwapTotal/{s=$2} END{print int(m/1024), int(s/1024)}' /proc/meminfo",
+        silent=True,
+    )
+    disk_avail_mb = run(client, "df -m / | awk 'NR==2{print $4}'", silent=True)
     parts = mem_check.split()
-    if len(parts) == 2 and int(parts[0]) <= 1200 and int(parts[1]) < 256:
-        print('  检测到小内存无 Swap，创建 1GB /swapfile...')
-        run(
-            client,
-            'fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile && '
-            'grep -q "/swapfile" /etc/fstab || echo "/swapfile none swap sw 0 0" >> /etc/fstab',
-            silent=True,
-        )
+    if len(parts) == 2 and int(parts[0]) <= 2500 and int(parts[1]) < 1024:
+        if disk_avail_mb.isdigit() and int(disk_avail_mb) >= 4096:
+            print('  检测到小内存 (<=2GB) 无足够 Swap，创建 2GB /swapfile...')
+            run(
+                client,
+                'if [ ! -f /swapfile ]; then '
+                '(fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none) && '
+                'chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile && '
+                '(grep -q "^/swapfile " /etc/fstab || echo "/swapfile none swap sw 0 0" >> /etc/fstab); '
+                'fi',
+                silent=True,
+            )
+        else:
+            print(f'  ⚠️ 系统盘剩余空间不足 4GB ({disk_avail_mb}MB)，跳过自动创建 2GB /swapfile')
 
     bbr = run(client, 'sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null', silent=True)
     qdisc = run(client, 'NIC=$(ip route show default | awk \'/default/{print $5;exit}\'); tc qdisc show dev "$NIC" | head -n 1', silent=True)

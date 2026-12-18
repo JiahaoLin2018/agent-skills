@@ -203,3 +203,52 @@ ExecStop=/bin/sh -c 'nft delete table inet ssh_local_only 2>/dev/null || true'
 WantedBy=multi-user.target
 ```
 
+---
+
+## 9. 小内存新机 2GB Swap 幂等配置模板（`<=2GB` 内存推荐）
+
+### 9.1 一键幂等创建 2GB `/swapfile` + 开机挂载 + `vm.swappiness=10`（远程 Linux 执行）
+
+```bash
+# 1. 先检查当前内存、Swap 与根盘可用空间（建议根盘剩余 >= 4GB 再执行）
+free -h && swapon --show && df -h /
+
+# 2. 若尚无 /swapfile，则创建 2GB Swap 并启用（fallocate 失败自动回退 dd）
+if [ ! -f /swapfile ]; then
+    (fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=progress) \
+    && chmod 600 /swapfile \
+    && mkswap /swapfile \
+    && swapon /swapfile
+fi
+
+# 3. 持久化开机挂载（幂等）
+grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+
+# 4. 降低换出倾向（通用业务/小机设 10；专跑 Redis/数据库建议设 1）
+cat <<'EOF' > /etc/sysctl.d/99-swap.conf
+vm.swappiness = 10
+EOF
+sysctl -p /etc/sysctl.d/99-swap.conf
+
+# 5. 验收
+free -h && swapon --show && sysctl vm.swappiness && grep -i swap /etc/fstab
+```
+
+### 9.2 已有 1GB `/swapfile` 安全扩容到 2GB（零重启）
+
+```bash
+# 先确认物理可用内存 > 当前 Swap 已用量，避免 swapoff 时 OOM
+free -h
+swapoff /swapfile && rm -f /swapfile
+# 然后直接运行上方 9.1 的第 2~5 步即可
+```
+
+### 9.3 回滚（彻底关闭并移除 `/swapfile`）
+
+```bash
+swapoff /swapfile 2>/dev/null || true
+rm -f /swapfile /etc/sysctl.d/99-swap.conf
+sed -i '\|^/swapfile |d' /etc/fstab
+sysctl --system >/dev/null
+```
+

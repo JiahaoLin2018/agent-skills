@@ -12,6 +12,7 @@
 - **一机一密 + 规范命名**：统一采用 `id_<算法>_<渠道或机器类型>_<归属或标识>` 与 `wg_<同上标识>.conf`，所有私钥在 `~/.ssh/config` 显式绑定 `IdentitiesOnly yes`，同步维护 `~/.ssh/KEYS.md` 密钥台账。
 - **与 VPN/Clash 100% 共存**：WireGuard 客户端 `AllowedIPs` 仅填管理私网段（不写 `0.0.0.0/0`、不接管 DNS），服务端不开 NAT/不改默认路由；Cloudflare Tunnel 仅按需由 `ProxyCommand` 临时拉起，零常驻内存。
 - **防锁死与防误删防火墙**：先验通独立私钥与加密隧道再封公网 22；`nftables` 仅通过独立 systemd 服务加载隔离表（`table inet ssh_wg_only` / `table inet ssh_local_only`），绝不执行 `flush ruleset`，避免误删宿主机既有规则（如 Hysteria 2 端口跳跃表）。
+- **小内存新机 2GB Swap 防 OOM 基线（可选）**：针对 `<=2GB` 内存云服务器 / VPS 提供幂等创建 2GB `/swapfile` + `/etc/fstab` 持久化 + `vm.swappiness=10`（Redis/数据库机 `1`）标准模板与安全扩容/回滚命令。
 
 ## 目录结构
 

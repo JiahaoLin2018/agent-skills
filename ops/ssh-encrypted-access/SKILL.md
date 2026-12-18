@@ -1,8 +1,8 @@
 ---
 name: ssh-encrypted-access
 description: >-
-  每台 Linux 服务器独立 Ed25519 密钥（一机一密）+ 禁密码登录 + 加密隧道接入（关闭公网 22 端口暴露）的标准化 SSH 安全加密方案：国内云服务器（阿里云/腾讯云）走 WireGuard 分流管理内网，海外 VPS（德/日/美等）走 Cloudflare Tunnel SSH (cloudflared) 避开跨国裸 WireGuard DPI 丢包黑洞，与本地 VPN/Clash 及服务端代理 100% 共存。
-  当用户提到新服务器 SSH 加密接入、SSH 加固、一机一密、配置独立 SSH 密钥、用 WireGuard 或 Cloudflare Tunnel (cloudflared) 关闭公网 22 端口、关闭 SSH 密码登录，或新建/接管任意国内云服务器与海外 VPS 并配置安全连接时，务必使用此技能。
+  每台 Linux 服务器独立 Ed25519 密钥（一机一密）+ 禁密码登录 + 加密隧道接入（关闭公网 22 端口暴露）+ 小内存新机 2GB Swap 防 OOM 基线的标准化 SSH 安全加密方案：国内云服务器（阿里云/腾讯云）走 WireGuard 分流管理内网，海外 VPS（德/日/美等）走 Cloudflare Tunnel SSH (cloudflared) 避开跨国裸 WireGuard DPI 丢包黑洞，与本地 VPN/Clash 及服务端代理 100% 共存。
+  当用户提到新服务器 SSH 加密接入、SSH 加固、一机一密、配置独立 SSH 密钥、用 WireGuard 或 Cloudflare Tunnel (cloudflared) 关闭公网 22 端口、关闭 SSH 密码登录、给小内存服务器开 2GB Swap，或新建/接管任意国内云服务器与海外 VPS 并配置安全连接时，务必使用此技能。
 ---
 
 # SSH 安全加密接入标准方案（一机一密 + 加密隧道）
@@ -197,6 +197,23 @@ Host <alias>
 
 #### B-5. 封禁公网 22 端口（独立隔离表，绝不 `flush ruleset`）
 仅在 B-4 实测通过后，按 [references/templates.md](references/templates.md) 部署 `ssh-local-only.service` 加载独立表 `table inet ssh_local_only`（仅放行 `lo` 访问 TCP 22、丢弃全部外部 TCP 22），**绝不启用带 `flush ruleset` 的默认 `nftables.service`**，避免误删服务端既有表（如 `table inet hy2_hopping`）。
+
+---
+
+## 可选顺手基线：小内存新机启用 2GB Swap（推荐 `<=2GB` 内存标配）
+
+对 **1C1G / 1C2G / 2C2G** 等小内存 Linux 服务器，Swap 是防止突发峰值（`apt upgrade`、`docker build`、`npm/pip` 安装、Redis `fork()` 持久化、并发连接飙升）触发 OOM Killer 强杀核心进程（甚至失联 SSH）的“安全气囊”。新机接管时顺手核查并启用即可：
+
+1. **先只读盘点**（已有 `>=2GB` Swap 或系统盘剩余 `<4GB` 时直接跳过）：
+   ```bash
+   free -h && swapon --show && df -h /
+   ```
+2. **创建并持久化 2GB `/swapfile` + 调低 `vm.swappiness`**（具体模板见 [references/templates.md](references/templates.md) 第 9 节）：
+   - 创建 2GB 文件（`fallocate -l 2G /swapfile`，不支持时自动回退 `dd`），权限严格设为 `600`，`mkswap` + `swapon`，幂等写入 `/etc/fstab`（`/swapfile none swap sw 0 0`）确保重启不丢。
+   - 写入 `/etc/sysctl.d/99-swap.conf` 设置 **`vm.swappiness = 10`**（平时死守物理内存、快见底时才启用 Swap 救命；若该机专跑 **Redis / 数据库**，建议收紧为 `vm.swappiness = 1`）。
+3. **验证与回滚**：
+   - 验证：`free -h` 显示 `Swap: 2.0Gi`、`swapon --show` 显示 `/swapfile 2G`、`sysctl vm.swappiness` 输出 `10`（或 `1`）、`grep swap /etc/fstab` 有持久记录。
+   - 若需从已有 1GB 扩容到 2GB：先确认 `free -h` 中物理 `available > Swap used`，再执行 `swapoff /swapfile && rm -f /swapfile` 后按第 9 节模板重建（零重启、零业务中断）。
 
 ---
 

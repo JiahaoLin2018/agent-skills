@@ -26,7 +26,7 @@ disable-model-invocation: true
 ## 核心能力
 
 - **开箱即用（自动初始化 3x-ui）**：新 VPS 若无 VLESS-Reality 入站，自动生成标准入站（TCP 443 + `xtls-rprx-vision` + `xray x25519` 密钥对 + 8 组 ShortID + Sniffing）和 1 个默认客户端；已有入站则保持 0 影响跳过。
-- **跨国高延迟内核调优（参考 `vpn-speed-harden`）**：BBR + `fq`/`mq` 自适应队列 + 32MB 缓冲 + `initcwnd 32` + 持久化 `net-tune-vpn.service` + 1GB Swap 保护。
+- **跨国高延迟内核调优（参考 `vpn-speed-harden`）**：BBR + `fq`/`mq` 自适应队列 + 32MB 缓冲 + `initcwnd 32` + 持久化 `net-tune-vpn.service` + **2GB Swap 保护**（`<=2GB` 内存自动创建 2GB `/swapfile` + `vm.swappiness=10` 防 OOM）。
 - **Hysteria 2 暴力加速双节点**：
   - UDP 443（与 VLESS-Reality TCP 443 零冲突）+ `20000-50000 -> 443` UDP 端口跳跃抗晚高峰 QoS
   - 支持 **自有海外域名 + `acme.sh` Let's Encrypt ECDSA 真证书自动续签**，也支持无域名时**自签证书兜底**
