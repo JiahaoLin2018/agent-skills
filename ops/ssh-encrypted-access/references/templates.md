@@ -1,30 +1,157 @@
 # SSH 安全加密接入配置模板（WireGuard / Cloudflare Tunnel 双路线）
 
-> 所有 `<占位符>` 在落地时替换为真实值；私钥与密码仅存本地/服务端 `0600` 配置文件，绝不写入文档或聊天记录。
+> 所有 `<占位符>` 与 `CHANGE_ME_*` 在落地时替换为真实值；私钥、密码哈希与凭据仅存本地/服务端 `0600` 配置文件，绝不写入文档、聊天记录或 Git 仓库。
 
 ---
 
-## 1. 服务端 WireGuard 配置：`/etc/wireguard/wg0.conf`（权限 `600`）
+## 1. 国内云默认方案（路线 A）：`wg-easy:14` Docker Compose（多人分发 + VPC 跳板）
 
-纯点对点运维管理通道，**不写 `PostUp/PostDown` NAT 转发**，零干扰服务端现有代理与路由：
+### 1.1 服务端 `/opt/wireguard-<env>/docker-compose.yml`
+
+```yaml
+services:
+  wireguard:
+    image: ghcr.io/wg-easy/wg-easy:14
+    container_name: wireguard-${WG_ENV}
+    environment:
+      - LANG=chs
+      - WG_HOST=${WG_HOST}
+      - PASSWORD_HASH=${WG_PASSWORD_HASH}
+      - WG_PORT=${WG_PORT:-58219}
+      - WG_DEFAULT_ADDRESS=${WG_DEFAULT_ADDRESS}
+      - WG_DEFAULT_DNS=${WG_DEFAULT_DNS:-}
+      - WG_ALLOWED_IPS=${WG_ALLOWED_IPS}
+      - WG_MTU=${WG_MTU:-1420}
+      - WG_PERSISTENT_KEEPALIVE=25
+      # 默认放行 WG 网段访问本机及同 VPC 内网；若需对跨界节点做最小权限限制，在 .env 中覆写 WG_POST_UP / WG_POST_DOWN
+      - WG_POST_UP=${WG_POST_UP:-iptables -t nat -A POSTROUTING -s ${WG_SUBNET} -o eth0 -j MASQUERADE}
+      - WG_POST_DOWN=${WG_POST_DOWN:-iptables -t nat -D POSTROUTING -s ${WG_SUBNET} -o eth0 -j MASQUERADE}
+    volumes:
+      - ./data:/etc/wireguard
+    ports:
+      - "${WG_PORT:-58219}:${WG_PORT:-58219}/udp"
+      # 管理台严格锁死本机回环，仅允许通过 SSH 隧道访问
+      - "127.0.0.1:${WG_UI_PORT:-51821}:51821/tcp"
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv4.ip_forward=1
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+```
+
+### 1.2 服务端 `/opt/wireguard-<env>/.env`（权限 `600`）
+
+```env
+# 环境标识（例：prod / test）
+WG_ENV=prod
+
+# 跳板服务器公网固定 IP 或域名
+WG_HOST=CHANGE_ME_PUBLIC_IP
+
+# 监听 UDP 端口（生产建议高位非标端口，如 58219，避开代理/业务端口）
+WG_PORT=58219
+
+# Web 管理台本机监听端口（仅绑定 127.0.0.1）
+WG_UI_PORT=51821
+
+# wg-easy v14 bcrypt 密码哈希
+# 生成命令：docker run --rm ghcr.io/wg-easy/wg-easy:14 wgpw '<你的强密码>'
+# 关键避坑：Docker Compose .env 中所有 "$" 必须双写为 "$$"（如 $$2a$$12$$...），去掉外层单引号
+WG_PASSWORD_HASH=CHANGE_ME_BCRYPT_HASH
+
+# WireGuard 虚拟网段（按环境隔离：生产 10.88.1.0/24，测试 10.88.2.0/24）
+WG_DEFAULT_ADDRESS=10.88.1.x
+WG_SUBNET=10.88.1.0/24
+
+# 默认留空（不推送 DNS，100% 不抢本地 Mac 的 Clash 分流与系统 DNS）
+# 若确实需要解析阿里云 PrivateZone 内网域名，再显式改为 100.100.2.136 并在 WG_ALLOWED_IPS 追加 ,100.100.2.136/32
+WG_DEFAULT_DNS=
+
+# 关键分流：只填 WG 网段 + 目标云 VPC 网段，严禁写 0.0.0.0/0
+WG_ALLOWED_IPS=10.88.1.0/24,172.16.0.0/16
+
+# ================= 可选：跨界节点最小权限白名单（仅生产按需启用）=================
+# 示例：限制跨界 CI Runner（固定 IP 10.88.1.10）仅能访问应用主服 172.16.1.1 的发版端口（如 22/5000），
+# 严禁访问生产数据库/Redis/其他内网服务：
+# WG_POST_UP=iptables -t nat -A POSTROUTING -s 10.88.1.0/24 -o eth0 -j MASQUERADE; iptables -I FORWARD 1 -s 10.88.1.10/32 -j DROP; iptables -I FORWARD 1 -s 10.88.1.10/32 -d 172.16.1.1/32 -p tcp -m multiport --dports 22,5000 -j ACCEPT
+# WG_POST_DOWN=iptables -t nat -D POSTROUTING -s 10.88.1.0/24 -o eth0 -j MASQUERADE; iptables -D FORWARD -s 10.88.1.10/32 -d 172.16.1.1/32 -p tcp -m multiport --dports 22,5000 -j ACCEPT; iptables -D FORWARD -s 10.88.1.10/32 -j DROP
+```
+
+### 1.3 跨界节点专用客户端模板（`/etc/wireguard/wg-prod.conf`，权限 `600`）
+
+适用于另一机房/另一云厂商的 CI Runner 等需要受控接入生产内网的 Linux 节点：
 
 ```ini
+# 启动命令：systemctl enable --now wg-quick@wg-prod
+# 安全要点：
+#   1. 禁止写 DNS = 行，避免覆盖原宿主机 DNS 解析
+#   2. AllowedIPs 仅填写最小目标内网 IP（/32），不劫持任何其他流量
+#   3. 开启 PersistentKeepalive = 25，穿透 NAT 保持长连接
+
 [Interface]
-Address = 10.66.<N>.1/24
-ListenPort = <WG_PORT>          # 默认 51820，务必避开现有代理/端口跳跃区间（如 20000-50000）
-PrivateKey = <SERVER_PRIVATE_KEY>
+PrivateKey = CHANGE_ME_CLIENT_PRIVATE_KEY
+Address = 10.88.1.10/32
+MTU = 1420
+# 切勿配置 DNS 行！
 
 [Peer]
-# Mac 运维客户端
-PublicKey = <MAC_PUBLIC_KEY>
-AllowedIPs = 10.66.<N>.2/32
+PublicKey = CHANGE_ME_SERVER_PUBLIC_KEY
+PresharedKey = CHANGE_ME_PRESHARED_KEY
+Endpoint = CHANGE_ME_PROD_WG_PUBLIC_IP:58219
+AllowedIPs = CHANGE_ME_TARGET_VPC_IP/32
+PersistentKeepalive = 25
+```
+
+### 1.4 本地 Mac `~/.ssh/config`（连 VPC 内网 IP）与管理台访问命令
+
+```sshconfig
+# 注意：wg-easy 跑在 Docker bridge 中，HostName 必须填宿主机/目标机的 VPC 内网 IP（不要填 10.88.1.1）
+Host <alias>
+    HostName 172.16.1.2
+    User root
+    Port 22
+    IdentityFile ~/.ssh/id_ed25519_<target>
+    IdentitiesOnly yes
+    AddKeysToAgent yes
+    UseKeychain yes
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+```
+
+日常打开 `wg-easy` 管理台给同事加号 / 扫码 / 停用（本地 Mac 执行）：
+
+```bash
+# 连上 WireGuard 后通过 SSH 端口转发访问，用完 Ctrl+C 关闭
+ssh -N -L 51821:127.0.0.1:51821 <alias>
+# 浏览器打开：http://127.0.0.1:51821
 ```
 
 ---
 
-## 2. 本地 Mac WireGuard 客户端配置（Split-Tunnel 分流）
+## 2. 国内云轻量备选（无 Docker 单机）：宿主机裸装 `wg-quick`
 
-保存为 `~/.ssh/wg_<target>.conf`（权限 `600`，例：`~/.ssh/wg_vps_overseas_de.conf`），导入 macOS 官方 WireGuard App 或 `wg-quick`：
+### 2.1 服务端 `/etc/wireguard/wg0.conf`（权限 `600`）
+
+纯点对点运维管理通道，**不写 `PostUp/PostDown` NAT 转发**，零干扰服务端现有路由：
+
+```ini
+[Interface]
+Address = 10.66.<N>.1/24
+ListenPort = <WG_PORT>          # 例：58219，避开现有业务/代理端口
+PrivateKey = <SERVER_PRIVATE_KEY>
+
+[Peer]
+PublicKey = <MAC_PUBLIC_KEY>
+AllowedIPs = 10.66.<N>.2/32
+```
+
+### 2.2 本地 Mac 客户端配置（`~/.ssh/wg_<target>.conf`，权限 `600`）
 
 ```ini
 [Interface]
@@ -35,74 +162,27 @@ Address = 10.66.<N>.2/32
 [Peer]
 PublicKey = <SERVER_PUBLIC_KEY>
 Endpoint = <SERVER_PUBLIC_IP>:<WG_PORT>
-# 关键：只分流管理私网段，绝不写 0.0.0.0/0，确保不影响 VPN 代理！
+# 关键：只分流管理私网段，绝不写 0.0.0.0/0
 AllowedIPs = 10.66.<N>.0/24
 PersistentKeepalive = 25
 ```
 
----
+### 2.3 Clash Verge Rev / Mihomo TUN 模式共存提示（两种模式通用）
 
-## 3. Clash Verge Rev / Mihomo 共存配置提示（仅当开启 TUN 模式时需要）
-
-若本地开启了系统代理模式，默认不影响 WireGuard；若开启了 **TUN 模式**，确保 Mihomo 配置中排除 WireGuard 管理网段（且保留 `GEOSITE,private,DIRECT`）：
+仅当本地开启 **TUN 模式** 时，将 WireGuard 网段与目标云 VPC 网段排除出 TUN 接管（同时保留 `GEOSITE,private,DIRECT`）：
 
 ```yaml
 tun:
   enable: true
   route-exclude-address:
+    - 10.88.0.0/16
     - 10.66.0.0/16
+    - 172.16.0.0/16
 ```
 
-如服务器公网 IP 本身是你的代理节点，可在 Clash 规则顶部确认其直连，避免 WireGuard UDP 握手套进代理回环：
+### 2.4 宿主机裸装专用 `nftables` 隔离表（仅限裸装 `wg0`，**严禁**用于 Docker `wg-easy`）
 
-```yaml
-rules:
-  - IP-CIDR,<SERVER_PUBLIC_IP>/32,DIRECT,no-resolve
-```
-
----
-
-## 4. 本地 Mac `~/.ssh/config` 条目
-
-```sshconfig
-Host <alias>
-    HostName 10.66.<N>.1
-    User root
-    Port 22
-    IdentityFile ~/.ssh/id_ed25519_<alias>
-    IdentitiesOnly yes
-    AddKeysToAgent yes
-    UseKeychain yes
-    ServerAliveInterval 30
-    ServerAliveCountMax 3
-```
-
----
-
-## 5. 服务端 SSH 加固 Drop-in：`/etc/ssh/sshd_config.d/99-wg-hardening.conf`
-
-```sshdconfig
-PubkeyAuthentication yes
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-ChallengeResponseAuthentication no
-PermitRootLogin prohibit-password
-MaxAuthTries 3
-```
-
-校验与热重载（先保留应急会话）：
-
-```bash
-sshd -t && systemctl reload ssh
-```
-
----
-
-## 6. 服务端 `nftables` 仅允许 WireGuard 访问 22 端口（独立隔离表，Debian 12/13 推荐）
-
-新建独立表 `table inet ssh_wg_only`，**绝不触碰**已有表（如 `table inet hy2_hopping`），不影响 443 / 20000-50000 / 36902 等其他端口：
-
-写入 `/etc/nftables.d/ssh-wg-only.nft`（或并入 `/etc/nftables.conf` 并确保 `systemctl enable nftables`）：
+写入 `/etc/nftables.d/ssh-wg-only.nft`，绝不调用 `flush ruleset`：
 
 ```nft
 table inet ssh_wg_only {
@@ -115,36 +195,46 @@ table inet ssh_wg_only {
 }
 ```
 
-加载与持久化核验：
-
-```bash
-nft -c -f /etc/nftables.d/ssh-wg-only.nft
-nft -f /etc/nftables.d/ssh-wg-only.nft
-nft list table inet ssh_wg_only
-```
-
-> 若云厂商控制台提供安全组（阿里云 / 腾讯云 / AWS），**同步在云安全组删除公网 `TCP 22` 入站规则、新增 `UDP <WG_PORT>` 入站规则**，实现云端 + 本机双保险。
-
 ---
 
-## 7. 回滚命令（经应急窗口或云端 VNC 执行）
+## 3. 服务端 SSH 纯公钥加固与应急回滚（全路线通用）
+
+### 3.1 `/etc/ssh/sshd_config.d/99-key-only.conf`
+
+```sshdconfig
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+PermitRootLogin prohibit-password
+MaxAuthTries 3
+```
+
+校验与热重载（保留应急窗口）：
 
 ```bash
-# 1. 临时放开本机 22 端口拦截
+sshd -t && systemctl reload ssh
+```
+
+### 3.2 应急回滚命令（经应急窗口或云端 VNC / Workbench 执行）
+
+```bash
+# 1. 若使用了本机 nftables 隔离表，临时移除
 nft delete table inet ssh_wg_only 2>/dev/null || true
 nft delete table inet ssh_local_only 2>/dev/null || true
 
-# 2. 如有需要，临时移走 SSH 加固文件并重载
-mv /etc/ssh/sshd_config.d/99-wg-hardening.conf /root/99-wg-hardening.conf.bak 2>/dev/null || true
+# 2. 若需临时恢复密码登录，移走加固 drop-in 并重载
 mv /etc/ssh/sshd_config.d/99-key-only.conf /root/99-key-only.conf.bak 2>/dev/null || true
 sshd -t && systemctl reload ssh
 ```
 
+> 云安全组收口回滚：登录阿里云/腾讯云控制台，在安全组临时放行自己当前公网 IP `/32` 访问 `TCP 22` 即可 30 秒恢复。
+
 ---
 
-## 8. 海外 VPS 专用：Cloudflare Tunnel SSH 模板（路线 B）
+## 4. 海外 VPS 专用（路线 B）：Cloudflare Tunnel SSH 模板
 
-### 8.1 服务端 `/etc/cloudflared/config.yml`（权限 `600`）
+### 4.1 服务端 `/etc/cloudflared/config.yml`（权限 `600`）
 
 ```yaml
 tunnel: <TUNNEL_ID>
@@ -155,11 +245,11 @@ ingress:
   - service: http_status:404
 ```
 
-### 8.2 服务端 `/etc/systemd/system/cloudflared-ssh.service`
+### 4.2 服务端 `/etc/systemd/system/cloudflared-ssh.service`
 
 ```ini
 [Unit]
-Description=Cloudflare Tunnel for Stealth SSH (<ssh_subdomain>)
+Description=Cloudflare Tunnel for Encrypted SSH (<ssh_subdomain>)
 After=network-online.target ssh.service
 Wants=network-online.target
 
@@ -175,7 +265,7 @@ CPUQuota=30%
 WantedBy=multi-user.target
 ```
 
-### 8.3 服务端隔离 `nftables` 表：`/etc/nftables.d/ssh-local-only.nft` + `ssh-local-only.service`
+### 4.3 服务端隔离 `nftables` 表：`/etc/nftables.d/ssh-local-only.nft` + `ssh-local-only.service`
 
 ```nft
 table inet ssh_local_only {
@@ -205,9 +295,9 @@ WantedBy=multi-user.target
 
 ---
 
-## 9. 小内存新机 2GB Swap 幂等配置模板（`<=2GB` 内存推荐）
+## 5. 小内存新机 2GB Swap 幂等配置模板（`<=2GB` 内存推荐）
 
-### 9.1 一键幂等创建 2GB `/swapfile` + 开机挂载 + `vm.swappiness=10`（远程 Linux 执行）
+### 5.1 一键幂等创建 2GB `/swapfile` + 开机挂载 + `vm.swappiness=10`（远程 Linux 执行）
 
 ```bash
 # 1. 先检查当前内存、Swap 与根盘可用空间（建议根盘剩余 >= 4GB 再执行）
@@ -234,16 +324,16 @@ sysctl -p /etc/sysctl.d/99-swap.conf
 free -h && swapon --show && sysctl vm.swappiness && grep -i swap /etc/fstab
 ```
 
-### 9.2 已有 1GB `/swapfile` 安全扩容到 2GB（零重启）
+### 5.2 已有 1GB `/swapfile` 安全扩容到 2GB（零重启）
 
 ```bash
 # 先确认物理可用内存 > 当前 Swap 已用量，避免 swapoff 时 OOM
 free -h
 swapoff /swapfile && rm -f /swapfile
-# 然后直接运行上方 9.1 的第 2~5 步即可
+# 然后直接运行上方 5.1 的第 2~5 步即可
 ```
 
-### 9.3 回滚（彻底关闭并移除 `/swapfile`）
+### 5.3 回滚（彻底关闭并移除 `/swapfile`）
 
 ```bash
 swapoff /swapfile 2>/dev/null || true
@@ -251,4 +341,3 @@ rm -f /swapfile /etc/sysctl.d/99-swap.conf
 sed -i '\|^/swapfile |d' /etc/fstab
 sysctl --system >/dev/null
 ```
-

@@ -23,7 +23,7 @@ VPS 节点部署、订阅服务 —— 自建代理工具链。
 
 | Skill | 描述 |
 |-------|------|
-| [ssh-encrypted-access](./ssh-encrypted-access/) | Linux 服务器 SSH 一机一密 + 禁用密码 + 加密隧道关闭公网 22（国内云 WireGuard 分流内网 / 海外 VPS Cloudflare Tunnel SSH 双路线） |
+| [ssh-encrypted-access](./ssh-encrypted-access/) | Linux 服务器 SSH 一机一密 + 禁用密码 + 加密隧道关闭公网 22（国内云 `wg-easy:14` 多人分发与 VPC 跳板 / 海外 VPS Cloudflare Tunnel SSH 双路线 + 2GB Swap 基线） |
 
 ### 🚀 CI/CD · 部署 · 容器
 独立微服务基础设施部署方案 —— 多环境隔离、全栈中间件、可观测性。
