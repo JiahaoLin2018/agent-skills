@@ -27,7 +27,7 @@
 2. **Cloudflare**：主域名 NS 托管在 Cloudflare，并已连接过一次 Cloudflare Workers & Pages GitHub App。
 3. **腾讯云国际站 EdgeOne（免备案免费加速）**：
    - 若尚未注册：建议先注册腾讯云国际站账号；
-   - 若账号下尚无免费站点：前往 **`https://edgeone.ai/zh/get-free-plan`**（或首页 `https://edgeone.ai/`）领取 **免费的 4 个站点（Free Plan）**，按 **CNAME 接入 + 全球可用区（不含中国大陆）** 添加主域名并记下 `ZoneId`。
+   - 若账号下尚无免费站点：Agent 会通过内置/独立浏览器打开 **`https://edgeone.ai/zh/get-free-plan`**（或 `https://edgeone.ai/`），引导用户完成登录后，**自动化代为领取免费的 4 个站点（Free Plan）**、按 **CNAME 接入 + 全球可用区（不含中国大陆）** 创建主域名站点并提取 `ZoneId`。
 4. **零打扰浏览器规范**：涉及云控制台建 Token、建 CAM 子账号或补授 GitHub App 仓库权限时，优先使用 Agent 内置独立浏览器或闲置独立浏览器 Profile，避免占用用户正在使用的主力 Chrome 窗口。
 
 ## 安装方式

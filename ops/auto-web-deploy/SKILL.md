@@ -47,15 +47,17 @@ description: 一句话全自动网站上线与下线标准流程（GitHub 建库
 - 域名 NS 已托管在 Cloudflare，且本机已安装并登录 `gh`（GitHub CLI）、`wrangler`（`npm i -g wrangler`）、`tccli`（`pip3 install tccli`）、`jq`、`curl`、`dig`。
 - Cloudflare 后台已通过「Workers & Pages → Connect to Git」安装并授权过一次 **Cloudflare Workers and Pages** GitHub App（建议授权 `All repositories`，若仅授权指定仓库也没关系，本技能支持自动检测并补授）。
 
-### 2. 腾讯云国际站 EdgeOne 开户与免费 4 站点领取（核心）
+### 2. 腾讯云国际站 EdgeOne 开户与免费 4 站点自动领取（核心）
 - **若用户还没有腾讯云 EdgeOne 国际站账号**：
   - 建议先注册 **腾讯云国际站（Tencent Cloud International）** 账号（区别于国内站：国际站免费版支持「全球可用区（不含中国大陆）」，**无需中国大陆 ICP 备案**即可使用香港/日本/新加坡亚太优质回国节点）。
-- **若用户已注册但账号下还没有可用站点**：
-  - 引导用户前往 EdgeOne 国际站免费套餐领取页 **`https://edgeone.ai/zh/get-free-plan`**（或首页 `https://edgeone.ai/`）获取 **免费的 4 个站点（Free Plan）** 用于 CDN 加速。
-  - 在 EdgeOne 控制台新增站点时：
-    - **服务区域**：选择 `全球可用区（不含中国大陆）`（免备案）；
-    - **接入方式**：选择 **`CNAME 接入`**（域名 NS 仍保留在 Cloudflare，互不冲突）；
-    - 建站完成后记下该站点的 **`ZoneId`**（形如 `zone-xxxxxxxxxxxx`）。
+- **若用户尚无 EdgeOne 站点（自动化领取流程）**：
+  1. 使用 **Agent 内置独立浏览器或独立的闲置浏览器** 后台打开 **`https://edgeone.ai/zh/get-free-plan`**（或首页 `https://edgeone.ai/`），**绝不占用用户主力 Chrome**；
+  2. 引导用户在该独立浏览器标签页完成账号登录（及可能出现的人机/图形验证）；
+  3. 用户确认登录后，由 Agent 在该独立浏览器后台**自动化完成免费 4 个站点套餐（Free Plan）的领取与开通**；
+  4. 随后自动在 EdgeOne 控制台添加用户主域名站点并提取 **`ZoneId`**（形如 `zone-xxxxxxxxxxxx`）：
+     - **服务区域**：选择 `全球可用区（不含中国大陆）`（免备案）；
+     - **接入方式**：选择 **`CNAME 接入`**（域名 NS 仍保留在 Cloudflare，互不冲突）；
+     - 若过程中弹出登录态过期、MFA 或图形验证码，立即暂停交由用户在该独立标签内手工通过后再继续自动执行。
 
 ---
 
