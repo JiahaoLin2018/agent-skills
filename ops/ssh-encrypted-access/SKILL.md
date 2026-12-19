@@ -252,6 +252,60 @@ Host <alias>
 
 ---
 
+## 应急临时处理方案（WireGuard / Cloudflare Tunnel 服务端异常失联救场）
+
+> **救援前提红线**：禁用 SSH 密码登录（`PasswordAuthentication no`）仅限制 SSH，不影响云厂商网页 VNC / Serial Console 的本地登录。务必保留高强度 root 本地密码离线存于密码管理器，**切勿** `passwd -l root` 锁死本地密码，确保任何网络故障下都能靠 VNC 进机。
+
+### 第 0 步：先做 30 秒本地自查（避免误开防火墙）
+
+1. **路线 A（WireGuard 连不上）**：确认本地 WireGuard 开关已开、切换网络后重新开关触发握手、检查 Clash TUN 是否排除了 WG/VPC 网段。
+2. **路线 B（CF Tunnel 连不上 / `websocket: bad handshake`）**：先用 `dig @1.1.1.1 +short <ssh_subdomain>` 核对解析；本地网络抖动或 DNS 污染时，**先借道本地代理 1 秒救急**（零改服务端）：
+   ```bash
+   HTTPS_PROXY=http://127.0.0.1:7897 ssh <alias>
+   ```
+
+### 场景 1：国内云服务器（WireGuard / `wg-easy:14` 服务端异常）
+
+按 **「单 IP 临时放行（最快）→ 控制台 VNC（终极兜底）」** 两级处理，具体命令见 [references/templates.md](references/templates.md) 第 6.1 节：
+
+1. **Level 1（首选，30 秒恢复，最小暴露面）**：
+   - 本地查当前公网出口 IP：`curl -s https://api.ipify.org`（假设为 `<MY_IP>`）。
+   - 去阿里云安全组 / 腾讯云防火墙，临时新增 1 条入方向规则：仅允许 **`<MY_IP>/32` 访问 `TCP 22`**（备注 `TEMP-EMERGENCY-SSH-用完必删`，**严禁放开 `0.0.0.0/0`**）。
+   - 直接用原独立 Ed25519 私钥直连公网 IP（公钥认证仍有效，无需改密码配置）：
+     ```bash
+     ssh -o IdentitiesOnly=yes -i ~/.ssh/id_ed25519_<target> root@<公网IP>
+     ```
+   - 登录后排查并恢复容器/服务：`docker logs --tail 80 wireguard-<env>` → `cd /opt/wireguard-<env> && docker compose up -d --force-recreate`（宿主机裸装则为 `systemctl restart wg-quick@wg0`）。
+2. **Level 2（终极兜底：本机防火墙误封 / `sshd` 或 Docker 崩溃）**：
+   - 登录云厂商免网络网页控制台：**阿里云 ECS「远程连接 → Workbench / VNC」** 或 **腾讯云「登录（OrcaTerm / VNC）」**。
+   - 原地排查修复 `docker` / `wireguard-<env>` / `sshd`；若是宿主机裸装 `nftables` 误封，可执行 `nft delete table inet ssh_wg_only 2>/dev/null || true` 临时解封。
+3. **修复后强制收口（严禁遗忘）**：
+   - 验证 WireGuard 隧道恢复 SSH 登录 → **立刻去云控制台删除 `<MY_IP>/32 -> TCP 22` 临时规则** → 本地 `nc -zv -w 4 <公网IP> 22` 确认重新超时不可达。
+
+### 场景 2：海外 VPS（Cloudflare Tunnel `cloudflared` 服务端异常）
+
+> 海外 VPS 本机 `table inet ssh_local_only` 已在内核层丢弃所有公网 `TCP 22`，**直接进 VPS 厂商网页 VNC / Serial Console 处理**（具体命令见 [references/templates.md](references/templates.md) 第 6.2 节）：
+
+1. **Step 1（原地修 `cloudflared`，不暴露公网 22）**：
+   - 登录厂商网页控制台 VNC（如 VPS KVM `Screen/VNC`、AWS Serial Console、Vultr/Hetzner Console）。
+   - 查日志定位原因（OOM / 凭证 / 网络）：`journalctl -u cloudflared-ssh -n 60 --no-pager`，执行 `systemctl restart cloudflared-ssh` 并确认出现 `Registered tunnel connection`。
+   - 若机房临时阻断 UDP 7844 导致 QUIC 建链失败：在 `/etc/systemd/system/cloudflared-ssh.service` 的 `ExecStart` 中加 **`--protocol http2`**（改走 TCP 443），`systemctl daemon-reload && systemctl restart cloudflared-ssh`。
+2. **Step 2（Cloudflare 大面积故障、急需临时公网直连 SSH）**：
+   - 在 VNC 终端仅向**内存**插入一条**单源 IP 白名单**（不修改磁盘规则、不触碰 `hy2_hopping` 等其他表、**绝不放开全网 `0.0.0.0/0`**）：
+     ```bash
+     nft insert rule inet ssh_local_only input ip saddr <MY_IP> tcp dport 22 accept
+     ```
+     *(若海外云带外置安全组如 AWS/GCP，同步仅放行 `<MY_IP>/32 -> TCP 22`。)*
+   - 本地 Mac 绕过 `ProxyCommand` 用原独立私钥直连公网 IP：
+     ```bash
+     ssh -o ProxyCommand=none -o IdentitiesOnly=yes -i ~/.ssh/id_ed25519_<target> root@<公网IP>
+     ```
+3. **Step 3（恢复后一键收回临时口子）**：
+   - 因为临时单 IP 规则仅在内存中，恢复后只需执行 **`systemctl restart ssh-local-only.service`** 即可按磁盘纯净模板重载并自动清掉临时放行规则（外置安全组同步删除 `<MY_IP>/32` 规则）。
+   - 本地复验：`ssh <alias> 'hostname && systemctl is-active cloudflared-ssh'` 通过，且 `nc -zv -w 4 <公网IP> 22` 重新超时不可达。
+
+---
+
 ## 台账同步（收尾必做）
 
 1. 查看新公钥指纹：`ssh-keygen -lf ~/.ssh/id_ed25519_<target>.pub`

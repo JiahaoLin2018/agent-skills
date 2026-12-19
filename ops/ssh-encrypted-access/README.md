@@ -14,6 +14,7 @@
 - **与本地 Clash / 上网 100% 共存**：`WG_ALLOWED_IPS` 仅填管理私网段 + VPC 网段（严禁 `0.0.0.0/0`），`WG_DEFAULT_DNS` 默认留空不劫持本地 DNS；Cloudflare Tunnel 仅按需由 `ProxyCommand` 临时拉起，零常驻内存。
 - **防锁死与防误删防火墙**：先验通独立私钥与加密隧道再封公网 22；`wg-easy` Docker 模式明确要求连 VPC 内网 IP 并优先通过云安全组收口（防误用宿主机 `wg0` 规则锁机）；海外 VPS `nftables` 仅通过独立 systemd 服务加载隔离表（`table inet ssh_local_only`），绝不执行 `flush ruleset`。
 - **小内存新机 2GB Swap 防 OOM 基线（可选）**：针对 `<=2GB` 内存云服务器 / VPS 提供幂等创建 2GB `/swapfile` + `/etc/fstab` 持久化 + `vm.swappiness=10`（Redis/数据库机 `1`）标准模板与安全扩容/回滚命令。
+- **应急临时失联救场手册**：覆盖本地 30 秒自查、国内云安全组单源 IP（`<MY_IP>/32`）临时放行 + Workbench/VNC 兜底、海外 VPS VNC 原地修复 / `--protocol http2` 降级 / 内存级单 IP `nftables` 临时放行与一键还原收口。
 
 ## 目录结构
 

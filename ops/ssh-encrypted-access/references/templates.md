@@ -341,3 +341,59 @@ rm -f /swapfile /etc/sysctl.d/99-swap.conf
 sed -i '\|^/swapfile |d' /etc/fstab
 sysctl --system >/dev/null
 ```
+
+---
+
+## 6. 应急临时接入与恢复命令速查模板（服务端通道异常救场）
+
+### 6.1 路线 A（国内云 WireGuard / `wg-easy:14` 异常）
+
+```bash
+# [本地 Mac] 1. 查当前公网出口 IP，仅将该 <MY_IP>/32 临时加入云安全组 TCP 22 入站规则（严禁 0.0.0.0/0）
+curl -s https://api.ipify.org
+
+# [本地 Mac] 2. 用原独立 Ed25519 私钥直连公网 IP 进机救场
+ssh -o IdentitiesOnly=yes -i ~/.ssh/id_ed25519_<target> root@<公网IP>
+
+# [远程 Linux] 3. 排查并重建 wg-easy 容器（或重启裸装 wg-quick）
+docker ps -a --filter name=wireguard
+docker logs --tail 80 wireguard-<env>
+cd /opt/wireguard-<env> && docker compose up -d --force-recreate
+docker exec wireguard-<env> wg show
+# （无 Docker 裸装模式用：systemctl status wg-quick@wg0 && systemctl restart wg-quick@wg0 && wg show）
+
+# [收口必做] 4. WireGuard 恢复登录后，立即在云控制台删除 <MY_IP>/32 -> TCP 22 临时规则，并验证封口：
+nc -zv -w 4 <公网IP> 22
+```
+
+### 6.2 路线 B（海外 VPS Cloudflare Tunnel `cloudflared` 异常）
+
+```bash
+# [本地 Mac] 0. 先试借道代理（应对本地 DNS 污染或运营商链路抖动，0 改服务端）
+HTTPS_PROXY=http://127.0.0.1:7897 ssh <alias>
+
+# [VPS 网页 VNC 终端] 1. 优先原地排查并重启 cloudflared-ssh（不暴露公网 22）
+systemctl status cloudflared-ssh --no-pager
+journalctl -u cloudflared-ssh -n 60 --no-pager
+systemctl restart cloudflared-ssh
+journalctl -u cloudflared-ssh -n 20 --no-pager | grep 'Registered tunnel connection'
+
+# [VPS 网页 VNC 终端] 2. 若 UDP 7844 受阻导致 QUIC 失败，可临时切 HTTP/2 (TCP 443)：
+# 在 /etc/systemd/system/cloudflared-ssh.service 的 ExecStart 中加入 --protocol http2，然后：
+# systemctl daemon-reload && systemctl restart cloudflared-ssh
+
+# [VPS 网页 VNC 终端] 3. 若 CF 故障急需临时公网直连：仅在内存放行单个源 IP（绝不放 0.0.0.0/0，不改磁盘文件）
+nft insert rule inet ssh_local_only input ip saddr <MY_IP> tcp dport 22 accept
+nft list table inet ssh_local_only
+
+# [本地 Mac] 4. 绕过 ProxyCommand 用原独立私钥直连公网 IP
+ssh -o ProxyCommand=none -o IdentitiesOnly=yes -i ~/.ssh/id_ed25519_<target> root@<公网IP>
+
+# [远程 VPS] 5. 故障恢复后一键清掉内存临时规则，还原纯净封口状态（不触碰其他 nftables 表）
+systemctl restart ssh-local-only.service
+nft list table inet ssh_local_only
+
+# [本地 Mac] 6. 复验 CF 隧道恢复且公网 22 重新不可达
+ssh <alias> 'hostname && systemctl is-active cloudflared-ssh'
+nc -zv -w 4 <公网IP> 22
+```
