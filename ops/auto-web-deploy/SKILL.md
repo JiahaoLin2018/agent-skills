@@ -104,8 +104,21 @@ bash "$SKILL_DIR/scripts/deploy-site.sh" \
   - 若用户的 Cloudflare GitHub App 已授权 **All repositories** → API 直接成功，**全程无需打开任何浏览器**；
   - 若仅授权了 **Only select repositories** → 脚本会立即报错退出码 `2` 并输出 `GITHUB_APP_AUTH_REQUIRED`。此时 Agent 自动使用 **内置/独立浏览器** 打开 `https://github.com/settings/installations` → 进入 `Cloudflare Workers and Pages` → `Configure` → 勾选新仓库保存（未登录则提示用户在该独立浏览器登一次），随后幂等重跑 `deploy-site.sh` 即可完成绑定与上线。
 
-### 4. 动态接口防缓存提醒
-若部署的是动态 API / SSR 服务，需在 Worker 响应头中返回 `Cache-Control: no-store`（或在 EdgeOne 规则引擎关闭对应路径缓存），避免动态响应被边缘节点误缓存。
+### 4. CDN 缓存策略与部署后必做提示（重要）
+每次部署完成后，**必须主动向用户提示 CDN 缓存更新与刷新注意事项**：
+- **动态 API / 鉴权页面（Basic Auth / SSR）**：必须在 Worker 响应头返回 `Cache-Control: private, no-store` 与 `Vary: Authorization`，避免 EdgeOne 节点误缓存动态响应或绕过鉴权；
+- **带内容 Hash 的 JS/CSS 与 `max-age=0` HTML**：发版后自动生效，一般无需手动刷新 CDN；
+- **同名替换的非 Hash 静态资源（图片、视频、PDF、在 `_headers` 配置了长 `max-age` 的静态文件）**：
+  - **最佳实践**：优先**更换文件名**（如 `hero-v2.mp4`）或**加版本号参数**（如 `/media/hero.mp4?v=2`），可同时绕过 EdgeOne 边缘节点与老用户浏览器本地缓存；
+  - **同名覆盖兜底**：发版后执行一键刷新脚本（底层调用 `tccli teo CreatePurgeTask`），并提醒用户老访客浏览器本地缓存仍可能受原 `max-age` 约束：
+    ```bash
+    # 整站刷新
+    bash "$SKILL_DIR/scripts/purge-cache.sh" --host my-site.example.com
+    # 按目录前缀刷新
+    bash "$SKILL_DIR/scripts/purge-cache.sh" --prefix https://my-site.example.com/media/
+    # 按精确 URL 刷新
+    bash "$SKILL_DIR/scripts/purge-cache.sh" --url https://my-site.example.com/media/hero.mp4
+    ```
 
 ### 5. 一键下线与资源清理（高危操作红线）
 执行下线清理前，**必须先向用户列出将被删除的 EdgeOne 加速域名、Cloudflare DNS 记录与 Cloudflare Worker 名称，获得明确确认后再加 `--yes` 执行**：
@@ -124,4 +137,5 @@ bash "$SKILL_DIR/scripts/destroy-site.sh" \
 1. `dig +short @1.1.1.1 <fqdn>` 返回 EdgeOne CNAME（`*.eo.dnse4.com`）与边缘节点 IP；
 2. `curl -sSI https://<fqdn>` 返回 `HTTP/2 200`（且响应头含 `eo-log-uuid` 及 `server: cloudflare`，HTTPS 证书有效）；
 3. 若静态目录为 `.`，抽查 `curl -sS -o /dev/null -w '%{http_code}' https://<fqdn>/.git/HEAD` 必须返回 **`404`**；
-4. 确认目标 GitHub 仓库 `gh secret list` 为空（零密钥）、且 Cloudflare Workers Builds 触发器已成功绑定 `main` 分支。
+4. 确认目标 GitHub 仓库 `gh secret list` 为空（零密钥）、且 Cloudflare Workers Builds 触发器已成功绑定目标分支；
+5. **向用户明确提示 CDN 缓存更新与刷新方式**（带 Hash 自动生效；同名覆盖长缓存静态文件建议改文件名/加 `?v=`，或执行 `scripts/purge-cache.sh` 刷新 EdgeOne 边缘缓存）。

@@ -55,7 +55,12 @@ bash scripts/deploy-site.sh \
   --name my-site \
   --subdomain my-site
 
-# 4. 一键下线清理（强制需确认 --yes；默认保留 GitHub 仓库）
+# 4. 需要即时刷新 EdgeOne CDN 缓存时（如同名替换了图片/视频等长缓存资源）
+bash scripts/purge-cache.sh --host my-site.example.com
+# 或按单文件精确刷新：
+bash scripts/purge-cache.sh --url https://my-site.example.com/media/hero.mp4
+
+# 5. 一键下线清理（强制需确认 --yes；默认保留 GitHub 仓库）
 bash scripts/destroy-site.sh \
   --name my-site \
   --subdomain my-site \
@@ -73,5 +78,6 @@ auto-web-deploy/
 └── scripts/
     ├── check-auth.sh       # GitHub / Cloudflare / EdgeOne 三端自检
     ├── deploy-site.sh      # 一键建库、CF Workers Builds 绑定、EdgeOne 加速与验活
+    ├── purge-cache.sh      # 一键刷新 EdgeOne CDN 缓存（整站 / 前缀 / URL）
     └── destroy-site.sh     # 一键清理 EdgeOne 域名、CF DNS 与 Worker
 ```
