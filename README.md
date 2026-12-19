@@ -19,6 +19,7 @@
 | [elk](./ops/elk/) | ops | 监控排查 | 自然语言查 ES 日志、traceId 关联追踪、AI 根因诊断 | ✅ |
 | [setup-transfer-clash](./ops/setup-transfer-clash/) | ops | 网络代理 | 一键部署 VPS 四节点全栈(3x-ui VLESS-Reality + BBR + Hysteria 2 + 日本家宽自动池/钉死 + 统一 HTTPS 订阅) | ✅ |
 | [ssh-encrypted-access](./ops/ssh-encrypted-access/) | ops | 安全加固 | Linux 服务器 SSH 一机一密 + 加密隧道关闭公网 22 端口（国内云 `wg-easy:14` 多人分发与 VPC 跳板 / 海外 VPS Cloudflare Tunnel 双路线 + 2GB Swap 基线） | ✅ |
+| [auto-web-deploy](./ops/auto-web-deploy/) | ops | CI/CD·部署 | 一句话全自动网站上下线（GitHub 零密钥 + CF Workers Builds 主动拉取 + 腾讯云国际站 EdgeOne 免费 4 站点加速 + CF 灰云 CNAME + 自动 HTTPS） | ✅ |
 | [tech-stack-setup ↗](https://github.com/JiahaoLin2018/tech-stack-setup) | ops | CI/CD·部署 | FinTech 级多环境隔离微服务基础设施部署方案:Spring Cloud 2025 + Docker Compose + K3s,20+ 个 `setup-*` 服务经 SSH 远程部署。**外部独立 repo,引用收录** | ✅ |
 
 > 📌 后续按 `general / product / frontend / backend / ops` 五大类逐步补充。
@@ -63,6 +64,7 @@ agent-skills/
 ├── frontend/           # 前端开发与设计 (UI / React / 视频)
 ├── backend/            # 服务端 (暂未收录)
 └── ops/                # 运维 (监控 / 网络代理 / 安全加固 / CI/CD)
+    ├── auto-web-deploy/
     ├── elk/
     ├── setup-transfer-clash/
     └── ssh-encrypted-access/
